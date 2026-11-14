@@ -88,6 +88,31 @@ LPCM_SAMPLES_PER_AU = LPCM_AUS_PER_PES * LPCM_FRAMES_PER_AU  # 480
 PTS_MASK = 0x1FFFFFFFF
 
 
+def _au_has_idr(data: bytes) -> bool:
+    """True when an Annex-B access unit contains an IDR slice (NAL type 5)."""
+    buf = data if isinstance(data, (bytes, bytearray)) else b""
+    i = 0
+    n = len(buf)
+    while i + 3 < n:
+        if buf[i] == 0 and buf[i + 1] == 0 and buf[i + 2] == 1:
+            nal = i + 3
+        elif (
+            i + 4 < n
+            and buf[i] == 0
+            and buf[i + 1] == 0
+            and buf[i + 2] == 0
+            and buf[i + 3] == 1
+        ):
+            nal = i + 4
+        else:
+            i += 1
+            continue
+        if nal < n and (buf[nal] & 0x1F) == 5:
+            return True
+        i = nal + 1
+    return False
+
+
 def ns_to_90k(ns: int) -> int:
     """Exact 90 kHz ticks. 1e9 ns -> 90000. Integer math, no float rounding."""
     if ns <= 0:
@@ -510,8 +535,11 @@ class WFDLPCMMuxer:
         self._cc_vid = [0]
         self._cc_aud = [0]
 
-        # Video: maxsize=2; Full → drop-oldest in _on_new_video_sample.
-        self._video_q: queue.Queue = queue.Queue(maxsize=2)
+        self._fps = int(fps) if int(fps or 60) > 0 else 60
+        # 100 ms program lead (PROGRAM_LEAD_90K). Six pictures at 60 fps.
+        # A blocking put froze vah264enc, so a full queue returns immediately.
+        self._drop_until_idr = False
+        self._video_q: queue.Queue = queue.Queue(maxsize=max(2, self._fps // 10))
         # ~240 ms at 10 ms / 1920-byte AU. Full → drop-oldest (not new) so
         # PTS/PCR cannot drift tens of seconds; dropping new left the sink
         # playing stale LPCM until it went unintelligible.
@@ -528,11 +556,11 @@ class WFDLPCMMuxer:
         # PCR, video PTS, and LPCM PTS share this 90 kHz clock.
         # A late access unit is discarded. discontinuity_indicator is set
         # only for that discarded unit, not for a silent timestamp nudge.
-        self._fps = int(fps) if int(fps or 60) > 0 else 60
         self._pcr_90k: int = 0
         self._clock_origin_ns: Optional[int] = None
         self._gst_origin_ns: Optional[int] = None
         self._last_video_pts: Optional[int] = None
+        self._video_pts_ns0: Optional[int] = None
         self._audio_pts_origin: Optional[int] = None
         self._audio_au_base: Optional[int] = None
         self._audio_discontinuity = False
@@ -572,19 +600,7 @@ class WFDLPCMMuxer:
             if ok:
                 pts_ns = buf.pts if buf.pts != Gst.CLOCK_TIME_NONE else 0
                 frame = (bytes(mapinfo.data), pts_ns)
-                try:
-                    self._video_q.put_nowait(frame)
-                except queue.Full:
-                    # Drop oldest, then enqueue the new frame.
-                    try:
-                        self._video_q.get_nowait()
-                    except queue.Empty:
-                        pass
-                    try:
-                        self._video_q.put_nowait(frame)
-                    except queue.Full:
-                        pass
-                    self.frames_dropped_video += 1
+                self._enqueue_video(frame)
                 buf.unmap(mapinfo)
             return Gst.FlowReturn.OK
 
@@ -637,18 +653,24 @@ class WFDLPCMMuxer:
         return pcr
 
     def _video_pts_for_ns(self, pts_ns: int) -> Optional[int]:
-        """Stamp each picture on the next exact frame of the program clock.
+        """Stamp a picture from its capture timestamp on the frame grid.
 
-        Capture timestamps bunch and fall behind PCR during motion. Quantizing
-        those stamps and dropping the collision was punching holes the sink
-        shows as a tear that then recovers. ``pts_ns`` is ignored for spacing.
-        Every picture we accept advances one frame (1500 ticks at 60 fps).
+        Audio access units already advance in real time. Spacing every
+        accepted picture by one frame makes video fall behind whenever the
+        encoder delivers fewer than 60 pictures a second, and the sink plays
+        the sound ahead of the picture. A dropped frame is a gap on this
+        grid. A timestamp that lands on the same slot still keeps the
+        picture, one frame later, so a bunched pair does not punch a hole.
         """
-        del pts_ns
         step = video_frame_ticks(self._fps)
-        if self._last_video_pts is None:
-            pts = PROGRAM_LEAD_90K
-        else:
+        if self._last_video_pts is None or self._video_pts_ns0 is None:
+            self._video_pts_ns0 = int(pts_ns)
+            self._last_video_pts = PROGRAM_LEAD_90K
+            return self._last_video_pts
+        delta = ns_to_90k(max(0, int(pts_ns) - self._video_pts_ns0))
+        quant = quantize_video_delta(delta, self._fps)
+        pts = (PROGRAM_LEAD_90K + quant) & PTS_MASK
+        if pts <= self._last_video_pts:
             pts = (self._last_video_pts + step) & PTS_MASK
         self._last_video_pts = pts
         return pts
@@ -666,13 +688,9 @@ class WFDLPCMMuxer:
             self._audio_pts_origin = target
             self._audio_au_base = au
         pts = self._audio_pts_origin + (au - self._audio_au_base) * grid
-        target = ((self._pcr_90k + PROGRAM_LEAD_90K) // grid) * grid
-        if pts + grid < target:
-            self._audio_discontinuity = True
-            self._audio_pts_origin = None
-            self._audio_au_base = None
-            self.audio_aus_discarded += 1
-            return None
+        # Do not drop an access unit because the sample clock is behind
+        # PCR. A discarded unit is a click. Queue overflow sets
+        # discontinuity on its own when a chunk is actually not sent.
         return pts & PTS_MASK
 
     def _revive_socket(self) -> None:
@@ -730,6 +748,42 @@ class WFDLPCMMuxer:
                     self._revive_socket()
                 break
         return ok
+
+    def _enqueue_video(self, frame: tuple[bytes, int]) -> None:
+        """Hold pictures for the 100 ms lead. Never block the encoder.
+
+        A picture that does not fit means the queued P-frames no longer
+        form a decodable run. Drop them, and every following non-IDR
+        access unit, until the next IDR. That is the picture the sink
+        can show cleanly.
+        """
+        if self._drop_until_idr:
+            if not _au_has_idr(frame[0]):
+                self.frames_dropped_video += 1
+                return
+            self._drop_until_idr = False
+        try:
+            self._video_q.put_nowait(frame)
+            return
+        except queue.Full:
+            pass
+        self._drop_until_idr = True
+        discarded = 0
+        try:
+            while True:
+                self._video_q.get_nowait()
+                discarded += 1
+        except queue.Empty:
+            pass
+        self.frames_dropped_video += discarded
+        if _au_has_idr(frame[0]):
+            self._drop_until_idr = False
+            try:
+                self._video_q.put_nowait(frame)
+                return
+            except queue.Full:
+                pass
+        self.frames_dropped_video += 1
 
     def _enqueue_audio(self, pcm: bytes) -> None:
         try:

@@ -39,7 +39,7 @@ Wi-Fi Display (Miracast) Options:
     --wfd-ffmpeg-stats       Show ffmpeg progress statistics for WFD streams
     --wfd-media-pipeline auto|ffmpeg|gst
                              RTP media sender (default: auto)
-    --wfd-capture-backend auto|portal|wf-recorder|x11grab
+    --wfd-capture-backend auto|portal|portal-lpcm|wf-recorder|x11grab
                              Desktop capture backend for wfd (default: auto)
     --wfd-latency-log PATH   Write latency/session events to JSONL log file
     --wfd-no-audio           Stream video only
@@ -152,9 +152,9 @@ def parse_args() -> argparse.Namespace:
                      dest="wfd_media_pipeline",
                      help="For --protocol wfd, RTP media sender: auto (gst for test-pattern, ffmpeg for desktop), ffmpeg, or gst")
     wfd.add_argument("--wfd-capture-backend", default="auto", dest="wfd_capture_backend",
-                     choices=["auto", "portal", "wf-recorder", "x11grab", "gst-x11"],
+                     choices=["auto", "portal", "portal-lpcm", "wf-recorder", "x11grab", "gst-x11"],
                      help="Desktop capture backend for --protocol wfd: auto (default), portal, "
-                          "wf-recorder, x11grab, or gst-x11 (X11 capture through the GStreamer "
+                          "portal-lpcm (one portal frame into the LPCM muxer), wf-recorder, x11grab, or gst-x11 (X11 capture through the GStreamer "
                           "MPEG-TS pipeline, for sinks that black-screen on the ffmpeg path)")
     wfd.add_argument("--wfd-latency-log", nargs="?", const="/tmp/fluxcast-wfd-latency.jsonl",
                      default=None, dest="wfd_latency_log",

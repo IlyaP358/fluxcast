@@ -60,12 +60,10 @@ def stderr_rebind_reason(line: str) -> str | None:
     next pause. ``capture pause timeout`` is the encoder actually wedged.
     """
     low = line.lower()
+    # A late encoder, a full pool, and a non-monotonic timestamp are
+    # picture skips. Rebuilding capture for them resets the clock.
     if "capture pause timeout" in low:
         return "encode-stall"
-    if "non monotonically" in low or "non-monotonically" in low:
-        return "dts"
-    if "buffer pool full" in low:
-        return "buffer-pool"
     return None
 
 

@@ -266,6 +266,7 @@ async def _start_portal_capture_async(
     preferred_position: Optional[tuple[int, int]] = None,
     preferred_size: Optional[tuple[int, int]] = None,
     allow_window: bool = False,
+    restore_token: Optional[str] = None,
 ) -> PortalCaptureSession:
     create_opts = {
         "session_handle_token": Variant("s", "fluxcast_session_" + secrets.token_hex(4)),
@@ -290,8 +291,13 @@ async def _start_portal_capture_async(
         "multiple": Variant("b", False),
         # 2: Embedded cursor.
         "cursor_mode": Variant("u", 2),
-        "persist_mode": Variant("u", 0),
+        # 2: remember this share until the user revokes it. A later
+        # restore_token skips the picker. 0 asked every time, including
+        # every capture restart.
+        "persist_mode": Variant("u", 2),
     }
+    if restore_token:
+        select_opts["restore_token"] = Variant("s", restore_token)
     await _portal_call_with_response(
         bus,
         member="SelectSources",
@@ -375,6 +381,7 @@ def start_portal_capture(
     preferred_position: Optional[tuple[int, int]] = None,
     preferred_size: Optional[tuple[int, int]] = None,
     allow_window: bool = False,
+    restore_token: Optional[str] = None,
 ) -> PortalCaptureSession:
     if (os.environ.get("XDG_SESSION_TYPE") or "").lower() != "wayland" and not os.environ.get("WAYLAND_DISPLAY"):
         raise PortalCaptureError("Portal backend requires an active Wayland session.")
@@ -389,6 +396,7 @@ def start_portal_capture(
                 preferred_position=preferred_position,
                 preferred_size=preferred_size,
                 allow_window=allow_window,
+                restore_token=restore_token,
             ),
             timeout=timeout + 5.0,
         )

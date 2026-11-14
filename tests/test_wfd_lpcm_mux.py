@@ -22,6 +22,7 @@ from drivers.wfd_lpcm_mux import (  # noqa: E402
     STREAM_TYPE_LPCM,
     WFD_LPCM_HEADER,
     WFDLPCMMuxer,
+    _au_has_idr,
     _build_pmt,
     _pcr_packet,
     ns_to_90k,
@@ -102,6 +103,31 @@ class TestProgramClock(unittest.TestCase):
     def _muxer(self):
         return WFDLPCMMuxer("127.0.0.1", 9, fps=60)
 
+    def test_au_idr_is_nal_type_5(self):
+        self.assertTrue(_au_has_idr(b"\x00\x00\x00\x01\x65\x00"))
+        self.assertTrue(_au_has_idr(b"\x00\x00\x01\x65\x00"))
+        self.assertFalse(_au_has_idr(b"\x00\x00\x00\x01\x41\x00"))
+        self.assertFalse(_au_has_idr(b"\x00\x00\x00\x01\x67\x00"))
+
+    def test_overflow_drops_until_idr(self):
+        m = self._muxer()
+        self.assertEqual(m._video_q.maxsize, 6)
+        pframe = b"\x00\x00\x00\x01\x41\x00"
+        for i in range(6):
+            m._enqueue_video((pframe, i))
+        self.assertEqual(m.frames_dropped_video, 0)
+        self.assertFalse(m._drop_until_idr)
+        m._enqueue_video((pframe, 6))
+        self.assertTrue(m._drop_until_idr)
+        self.assertTrue(m._video_q.empty())
+        self.assertEqual(m.frames_dropped_video, 7)
+        m._enqueue_video((pframe, 7))
+        self.assertEqual(m.frames_dropped_video, 8)
+        self.assertTrue(m._video_q.empty())
+        m._enqueue_video((b"\x00\x00\x00\x01\x65\x88", 8))
+        self.assertFalse(m._drop_until_idr)
+        self.assertEqual(m._video_q.get_nowait()[1], 8)
+
     def test_video_pts_advances_one_frame_even_when_capture_bunches(self):
         m = self._muxer()
         m._pcr_90k = 50_000
@@ -111,7 +137,9 @@ class TestProgramClock(unittest.TestCase):
         third = m._video_pts_for_ns(5_000_000_000)
         self.assertEqual(first, PROGRAM_LEAD_90K)
         self.assertEqual(second, first + 1500)
-        self.assertEqual(third, second + 1500)
+        # Five seconds of capture time is a gap, not another single frame.
+        # That keeps video on the same clock as real-time audio.
+        self.assertEqual(third, first + 450_000)
         self.assertEqual(m.video_frames_dropped_late, 0)
 
     def test_audio_pts_steps_one_access_unit(self):
@@ -123,15 +151,15 @@ class TestProgramClock(unittest.TestCase):
         self.assertEqual(second - first, AUDIO_AU_TICKS)
         self.assertFalse(m._audio_discontinuity)
 
-    def test_late_audio_au_is_discarded_with_discontinuity(self):
+    def test_late_audio_au_is_kept_on_the_grid(self):
         m = self._muxer()
         m._pcr_90k = 200_000
         m._audio_pts_origin = 0
         m._audio_au_base = 0
         pts = m._take_audio_pts(0)
-        self.assertIsNone(pts)
-        self.assertTrue(m._audio_discontinuity)
-        self.assertEqual(m.audio_aus_discarded, 1)
+        self.assertEqual(pts, 0)
+        self.assertFalse(m._audio_discontinuity)
+        self.assertEqual(m.audio_aus_discarded, 0)
 
     def test_discarded_chunk_sets_discontinuity(self):
         import queue

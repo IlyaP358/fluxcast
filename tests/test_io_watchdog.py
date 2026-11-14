@@ -55,6 +55,12 @@ class StderrRebindReasonTest(unittest.TestCase):
             "encode-stall",
         )
 
+    def test_pool_and_timestamp_skips_do_not_restart(self):
+        self.assertIsNone(stderr_rebind_reason("buffer pool full; dropping oldest"))
+        self.assertIsNone(
+            stderr_rebind_reason("dropping non-monotonic frame ts=1 last=2")
+        )
+
 
 class ImpairmentDebounceTest(unittest.TestCase):
     def test_encode_stall_is_faster_than_dts(self):

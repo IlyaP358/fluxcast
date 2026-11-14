@@ -23,6 +23,28 @@ from ..modes import _h264_level_for_mode
 from ..net import _ffmpeg_sender_args
 
 
+def _vah264enc_qvbr_available() -> bool:
+    """True when this machine's vah264enc lists quality-defined VBR."""
+    try:
+        out = subprocess.check_output(
+            ["gst-inspect-1.0", "vah264enc"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return "(1024): qvbr" in out
+
+
+def _bitrate_kbps(value: object) -> int:
+    text = str(value).strip().lower()
+    if text.endswith("k"):
+        return max(1, int(float(text[:-1])))
+    if text.endswith("m"):
+        return max(1, int(float(text[:-1]) * 1000))
+    return max(1, int(float(text)))
+
+
 def _end_session_on_portal_revoke() -> None:
     """Stop the cast the same way Ctrl+C does.
 
@@ -63,6 +85,221 @@ class PortalMixin:
         # closed window stays on the TV until the user notices (#62).
         session.on_closed = _end_session_on_portal_revoke
         return session
+
+    def _start_desktop_portal_lpcm(self) -> None:
+        """Portal frame, then the existing VAAPI encode and LPCM muxer.
+
+        pipewiresrc delivers one finished screencast buffer. Queue depth is
+        2 and resend-last is off, so a buffer returns when GStreamer unrefs
+        it. ffmpeg and WFDLPCMMuxer are the same packetizer as the
+        wf-recorder raw pipe. Default capture stays wf-recorder.
+        """
+        if not shutil.which("gst-launch-1.0"):
+            raise WFDNotReady("portal-lpcm requires gst-launch-1.0.")
+        missing = [name for name in ("pipewiresrc", "vapostproc", "vah264enc", "h264parse")
+                   if not _gst_has_element(name)]
+        if missing:
+            raise WFDNotReady(
+                "portal-lpcm is missing GStreamer elements: " + ", ".join(missing)
+            )
+        monitor = self.config.monitor
+        if monitor is None:
+            raise WFDNotReady("portal-lpcm requires a selected monitor.")
+
+        meta = self._desktop_bitrate_plan(monitor)
+        audio_monitor = self._normalize_sink_monitor(
+            self.config.audio_device or _detect_audio_monitor() or ""
+        )
+        try:
+            from drivers.wfd_lpcm_mux import WFDLPCMMuxer
+        except ImportError as exc:
+            raise WFDNotReady(f"WFDLPCMMuxer unavailable: {exc}") from exc
+
+        if self.portal_session is not None:
+            print("[FluxCast WFD Media] Reusing the open portal screen share.")
+            session = self.portal_session
+        else:
+            token_path = os.path.expanduser(
+                "~/.local/state/omarchy-miracast/portal-restore.token"
+            )
+            restore = ""
+            try:
+                restore = open(token_path).read().strip()
+            except OSError:
+                restore = ""
+            print("[FluxCast WFD Media] Opening portal screen share for the Miracast output.")
+            try:
+                self.portal_session = start_portal_capture(
+                    timeout=120.0,
+                    preferred_position=(monitor.x, monitor.y),
+                    preferred_size=(monitor.width, monitor.height),
+                    allow_window=False,
+                    restore_token=restore or None,
+                )
+            except PortalCaptureError as exc:
+                raise WFDNotReady(f"portal capture setup failed: {exc}") from exc
+            session = self.portal_session
+            if session.restore_token:
+                try:
+                    os.makedirs(os.path.dirname(token_path), exist_ok=True)
+                    with open(token_path, "w") as token_file:
+                        token_file.write(session.restore_token)
+                except OSError as exc:
+                    print(f"[FluxCast WFD Media] Could not save portal restore token: {exc}")
+        if session.source_type not in (None, 1, 4):
+            close_portal_capture(session)
+            self.portal_session = None
+            raise WFDNotReady(
+                "portal-lpcm needs a monitor share. The portal did not return one."
+            )
+        session.on_closed = _end_session_on_portal_revoke
+        src_w, src_h = session.size or (monitor.width, monitor.height)
+        out_w, out_h = meta["parsed_out"]
+        cap_w, cap_h = (out_w, out_h) if out_w and out_h else (src_w, src_h)
+        fps = int(self.config.fps or 60)
+        bitrate_kbps = _bitrate_kbps(meta["effective_bitrate"])
+        gop = int(meta["gop"] or fps)
+        selector = _pipewiresrc_selector_attempts(
+            session.pw_node_id, stream_label=session.stream_label
+        )[0][1]
+
+        r_fd, w_fd = os.pipe()
+        os.set_inheritable(r_fd, True)
+        os.set_inheritable(w_fd, True)
+        ar_fd, aw_fd = os.pipe()
+        os.set_inheritable(ar_fd, True)
+        os.set_inheritable(aw_fd, True)
+
+        print(f"[FluxCast WFD Media] Capturing via portal node : {session.pw_node_id}")
+        cpb_kb = max(1, int(bitrate_kbps) // 10)
+        use_qvbr = _vah264enc_qvbr_available()
+        if use_qvbr:
+            rate_args = [
+                "rate-control=qvbr",
+                "qpi=16",
+                f"bitrate={int(bitrate_kbps)}",
+                f"cpb-size={cpb_kb}",
+            ]
+            print(
+                "[FluxCast WFD Media] Video encoder   : "
+                f"vah264enc QVBR qpi=16 bitrate={int(bitrate_kbps)}k "
+                f"cpb={cpb_kb}Kb gop={gop} "
+                "[portal DMA-BUF → GPU convert → GPU encode] + WFDLPCMMuxer"
+            )
+        else:
+            rate_args = [
+                "rate-control=cqp",
+                "qpi=16",
+                "qpp=16",
+                "qpb=16",
+            ]
+            print(
+                "[FluxCast WFD Media] Video encoder   : "
+                f"vah264enc CQP 16 gop={gop} (qvbr unavailable) "
+                "[portal DMA-BUF → GPU convert → GPU encode] + WFDLPCMMuxer"
+            )
+
+        muxer = WFDLPCMMuxer(
+            self.tv_ip,
+            self.sink_rtp_port,
+            local_ip=self.local_ip,
+            local_port=self.config.source_port,
+            bind_iface=self.tx_interface,
+            fps=fps,
+        )
+        vid_pipeline = (
+            f"fdsrc fd={r_fd} do-timestamp=true ! "
+            "h264parse config-interval=-1 ! "
+            "video/x-h264,stream-format=byte-stream,alignment=au ! "
+            "appsink name=sink sync=false max-buffers=1 drop=true"
+        )
+        aud_pipeline = (
+            f"fdsrc fd={ar_fd} do-timestamp=true ! "
+            "audio/x-raw,format=S16LE,rate=48000,channels=2,"
+            "layout=interleaved ! "
+            "audioconvert ! audio/x-raw,format=S16BE ! "
+            "audiobuffersplit output-buffer-size=1920 ! "
+            "appsink name=sink sync=false max-buffers=32 drop=false"
+        )
+        try:
+            muxer.start(vid_pipeline, aud_pipeline)
+        except Exception:
+            os.close(r_fd)
+            os.close(w_fd)
+            os.close(ar_fd)
+            os.close(aw_fd)
+            muxer.stop()
+            close_portal_capture(self.portal_session)
+            self.portal_session = None
+            raise
+
+        # Two buffers, leaky. Holding the portal buffer with no queue, and
+        # blocking the muxer when its queue was full, both froze vah264enc
+        # while audio kept going. This is the pipeline that held ~58 fps.
+        gst_cmd = [
+            "gst-launch-1.0", "-q",
+            "pipewiresrc", f"fd={session.pw_fd}", *selector,
+            "do-timestamp=true",
+            "!", "queue",
+            "max-size-buffers=2", "max-size-bytes=0", "max-size-time=0",
+            "leaky=downstream",
+            "!", "vapostproc",
+            "!", "capsfilter",
+            f"caps=video/x-raw(memory:VAMemory),format=NV12,width={cap_w},height={cap_h}",
+            "!", "vah264enc",
+            *rate_args,
+            "target-usage=2",
+            f"key-int-max={gop}",
+            "b-frames=0",
+            "!", "h264parse", "config-interval=-1",
+            "!", "capsfilter",
+            "caps=video/x-h264,stream-format=byte-stream,alignment=au",
+            "!", "fdsink", "fd=1", "sync=false",
+        ]
+        gst_proc = subprocess.Popen(
+            gst_cmd,
+            stdout=w_fd,
+            stderr=subprocess.PIPE,
+            pass_fds=(session.pw_fd, w_fd),
+        )
+        os.close(w_fd)
+        self._watch_sender_stderr(gst_proc, "portal-lpcm")
+        self._start_ffmpeg_io_watchdog(gst_proc)
+        aud_cmd = self._lpcm_audio_capture_cmd(audio_monitor)
+        aud_proc = subprocess.Popen(aud_cmd, stdout=aw_fd, stderr=None, pass_fds=(aw_fd,))
+        os.close(aw_fd)
+        time.sleep(2.0)
+        if (
+            gst_proc.poll() is not None
+            or aud_proc.poll() is not None
+            or not muxer._mux_thread
+            or not muxer._mux_thread.is_alive()
+        ):
+            err = ""
+            if gst_proc.stderr is not None:
+                try:
+                    err = gst_proc.stderr.read1(800).decode("utf-8", "replace")
+                except Exception:
+                    err = ""
+            muxer.stop()
+            for proc in (gst_proc, aud_proc):
+                if proc.poll() is None:
+                    proc.terminate()
+            os.close(r_fd)
+            os.close(ar_fd)
+            close_portal_capture(self.portal_session)
+            self.portal_session = None
+            raise WFDNotReady("portal-lpcm muxer failed to stay up" + (f": {err}" if err else ""))
+        self._lpcm_muxer = muxer
+        self.processes = [gst_proc, aud_proc]
+        self._lpcm_video_fd = r_fd
+        self._lpcm_audio_fd = ar_fd
+        self._portal_pw_fd = session.pw_fd
+        print(
+            f"[FluxCast WFD Media] LPCM muxer up (portal) "
+            f"(audio_frames={muxer.audio_frames_sent}, video_frames={muxer.frames_sent})"
+        )
+
     def _start_desktop_portal_ffmpeg(self) -> None:
         """
         Portal capture with ffmpeg doing the encode and mux.

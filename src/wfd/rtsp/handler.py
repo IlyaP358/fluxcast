@@ -239,6 +239,8 @@ class _WFDRTSPHandler(socketserver.StreamRequestHandler):
         )
         if self.media_config.uibc:
             body += "wfd_uibc_capability\r\n"
+        # MS-WFDPE. A sink that does not implement it omits the key.
+        body += "microsoft_latency_management_capability\r\n"
         self._send_request(
             "M3_GET_PARAMETER",
             "GET_PARAMETER",
@@ -258,6 +260,11 @@ class _WFDRTSPHandler(socketserver.StreamRequestHandler):
             "wfd_client_rtp_ports: RTP/AVP/UDP;unicast "
             f"{self.sink_rtp_port} {sink_rtcp_port} mode=play\r\n"
         )
+        if getattr(self, "sink_latency_mode", None):
+            body += (
+                "microsoft_latency_management_capability: "
+                f"{self.sink_latency_mode}\r\n"
+            )
         if self.media_config.uibc and getattr(self, "sink_supports_uibc", False):
             from drivers import uibc
             body += (
@@ -311,6 +318,18 @@ class _WFDRTSPHandler(socketserver.StreamRequestHandler):
             self.sink_video_format = _parse_sink_video_format(
                 params.get("wfd_video_formats", "")
             )
+            latency = (
+                params.get("microsoft_latency_management_capability") or ""
+            ).lower()
+            # Ask the sink to buffer. "high" is for a movie; without a
+            # signal that a video is full-screen, "normal" is the mode
+            # that keeps latency under 100 ms without painting every packet.
+            self.sink_latency_mode = "normal" if "supported" in latency else None
+            if self.sink_latency_mode:
+                print(
+                    "[FluxCast WFD RTSP] sink supports latency management; "
+                    "using normal"
+                )
             if self.media_config.uibc:
                 self.sink_supports_uibc = _sink_advertises_uibc(params)
                 if not self.sink_supports_uibc:
@@ -730,9 +749,11 @@ class _WFDRTSPHandler(socketserver.StreamRequestHandler):
             lpcm = getattr(media, "_lpcm_muxer", None)
             video_frames = 0
             audio_frames = 0
+            video_dropped = 0
             if lpcm is not None:
                 video_frames = int(getattr(lpcm, "frames_sent", 0) or 0)
                 audio_frames = int(getattr(lpcm, "audio_frames_sent", 0) or 0)
+                video_dropped = int(getattr(lpcm, "frames_dropped_video", 0) or 0)
             prev_video = self._last_video_frames
             prev_audio = self._last_audio_frames
             self._last_video_frames = video_frames
@@ -852,6 +873,7 @@ class _WFDRTSPHandler(socketserver.StreamRequestHandler):
                 f"{', '.join(states)}; {media.tx_summary()}"
                 + (
                     f"; video_frames={video_frames} audio_frames={audio_frames}"
+                    f" video_dropped={video_dropped}"
                     if lpcm is not None
                     else ""
                 )

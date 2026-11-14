@@ -34,6 +34,7 @@ class WFDMediaPipeline(TestPatternMixin, PortalMixin, X11Mixin, WlrootsMixin):
         self.portal_session: Optional[PortalCaptureSession] = None
         self._portal_gst_cmd: Optional[list[str]] = None
         self._portal_pw_fd: Optional[int] = None
+        self._idr_write_fd: Optional[int] = None
         self._lpcm_muxer = None   # WFDLPCMMuxer instance for Microsoft adapter
         # True while restart_video() is swapping capture/encode processes.
         # RTSP keepalive/health probes skip hard-fail while this is set.
@@ -149,6 +150,38 @@ class WFDMediaPipeline(TestPatternMixin, PortalMixin, X11Mixin, WlrootsMixin):
                 setattr(self, attr, None)
         close_portal_capture(self.portal_session)
         self.portal_session = None
+        idr_fd = getattr(self, "_idr_write_fd", None)
+        if idr_fd is not None:
+            try:
+                import os as _os
+
+                _os.close(idr_fd)
+            except OSError:
+                pass
+            self._idr_write_fd = None
+
+    def request_idr_frame(self) -> None:
+        """Ask an encoder for an IDR when it registered a control fd.
+
+        Wi-Fi Display wfd_idr_request is one I-frame in the open stream.
+        The portal gst-launch path does not register a fd, so this is a
+        no-op there and the next natural IDR is the recovery.
+        """
+        import os as _os
+
+        fd = getattr(self, "_idr_write_fd", None)
+        if fd is None:
+            print(
+                "[FluxCast WFD Media] IDR request has no encoder control",
+                flush=True,
+            )
+            return
+        try:
+            _os.write(fd, b"k")
+        except OSError as exc:
+            print(f"[FluxCast WFD Media] IDR request write failed: {exc}", flush=True)
+            return
+        print("[FluxCast WFD Media] IDR requested on vah264enc", flush=True)
 
     def _kill_orphan_wf_recorders(self) -> None:
         """Best-effort: reap capture orphans left after a failed rebind."""
@@ -260,10 +293,13 @@ class WFDMediaPipeline(TestPatternMixin, PortalMixin, X11Mixin, WlrootsMixin):
                         pass
                     setattr(self, attr, None)
             self._kill_orphan_wf_recorders()
-            close_portal_capture(self.portal_session)
-            self.portal_session = None
-            self._portal_gst_cmd = None
-            self._portal_pw_fd = None
+            # portal-lpcm keeps the ScreenCast session. Closing it and
+            # calling Start again is what pops the share picker.
+            if self.config.capture_backend != "portal-lpcm":
+                close_portal_capture(self.portal_session)
+                self.portal_session = None
+                self._portal_gst_cmd = None
+                self._portal_pw_fd = None
             # Allow the RTP source port to be rebound (LPCM muxer binds it).
             _time.sleep(0.75)
             # Reload encode knobs written by miracast-ctl before SIGUSR1.
@@ -415,6 +451,8 @@ class WFDMediaPipeline(TestPatternMixin, PortalMixin, X11Mixin, WlrootsMixin):
                     self._start_desktop_x11grab()
                 elif backend == "gst-x11":
                     self._start_desktop_gst_x11()
+                elif backend == "portal-lpcm":
+                    self._start_desktop_portal_lpcm()
                 elif backend == "portal":
                     # mpegtsmux cannot stamp the PSI version, so the AOSP
                     # layout needs ffmpeg to do the muxing (#84).
