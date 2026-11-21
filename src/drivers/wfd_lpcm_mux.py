@@ -93,9 +93,11 @@ AUDIO_FIFO_TARGET_FRAMES = 960
 AUDIO_FIFO_CAP_FRAMES = 48_000
 # Steady steer. ±200 ppm covers the null-sink clock.
 AUDIO_RATIO_PPM = 200
-# A mux stall leaves PTS behind the program clock. Catch up by stretching,
-# up to 2%, instead of splicing. 2% is a short pitch change, not a dropout.
+# A small gap is closed by stretching, up to 2%. Past the 100 ms lead the
+# sink was given, the television has already underrun. Splice once so it
+# can lock again. 150 ms is that point.
 AUDIO_CATCHUP_PPM = 20_000
+AUDIO_RESYNC_LATE_AUS = 15
 # Rejoin only when capture has produced nothing for a full second.
 AUDIO_REJOIN_LATE_AUS = 100
 # One drain must not emit an unbounded stall as silence.
@@ -570,6 +572,19 @@ class LPCMAudioClock:
             emitted = 0
             while self._next_au <= due and emitted < AUDIO_PULL_MAX:
                 late = due - self._next_au
+                # Samples are flowing, but the timestamps are already
+                # behind the lead. One discontinuity lets the sink lock.
+                if (
+                    late >= AUDIO_RESYNC_LATE_AUS
+                    and self.level_frames() >= LPCM_SAMPLES_PER_AU
+                ):
+                    log.warning(
+                        "LPCM audio %.0f ms behind the lead; resyncing onto PCR",
+                        late * 10,
+                    )
+                    self._next_au = due
+                    self._discontinuity = True
+                    late = 0
                 body = self._read_au(self._ratio(late))
                 if body is None:
                     # A scheduling stall keeps this access unit's place

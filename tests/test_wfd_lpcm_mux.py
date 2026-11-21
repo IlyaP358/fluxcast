@@ -236,6 +236,27 @@ class TestProgramClock(unittest.TestCase):
         self.assertEqual(again[0][0], first[0][0] + 2 * AUDIO_AU_TICKS)
         self.assertLess(clock._ratio(8), 1.0)
 
+    def test_stall_past_the_lead_resyncs_onto_pcr(self):
+        from drivers.wfd_lpcm_mux import AUDIO_RESYNC_LATE_AUS
+
+        clock = LPCMAudioClock()
+        clock.push(self._tone(AUDIO_FIFO_TARGET_FRAMES))
+        first = clock.pull(0)
+        clock.pull(AUDIO_AU_TICKS)
+        # Fresh samples, so this is not a dead capture. The gap is past
+        # the lead, which is the underrun the sink does not leave on its own.
+        pcr = (AUDIO_RESYNC_LATE_AUS + 5) * AUDIO_AU_TICKS
+        clock.push(self._tone(AUDIO_FIFO_TARGET_FRAMES))
+        again = clock.pull(pcr)
+        self.assertEqual(len(again), 1)
+        self.assertTrue(again[0][2])
+        due = (
+            (pcr + PROGRAM_LEAD_90K) // AUDIO_AU_TICKS
+        ) * AUDIO_AU_TICKS
+        self.assertEqual(again[0][0], due)
+        self.assertGreater(again[0][0], first[0][0] + AUDIO_AU_TICKS)
+        self.assertNotEqual(again[0][1], bytes(LPCM_PCM_BYTES_PER_PES))
+
     def test_dead_capture_rejoins_pcr(self):
         from drivers.wfd_lpcm_mux import AUDIO_REJOIN_LATE_AUS
 
