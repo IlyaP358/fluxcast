@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from wfd.config import WFDMediaConfig  # noqa: E402
 from wfd.media.pipeline import WFDMediaPipeline
-from wfd.outputs import monitor_fingerprint, monitor_scale  # noqa: E402
+from wfd.outputs import geometry_rebind_decision, monitor_fingerprint, monitor_scale  # noqa: E402
 from wfd.rtsp.rtsp_server import WFDRTSPServer  # noqa: E402
 
 
@@ -204,6 +204,31 @@ class CaptureGeometryFingerprintTest(unittest.TestCase):
         self.assertEqual(pipe.capture_geometry_fp, "hotyeah|1920|1080|60.0|1.0|0|0")
 
 
+class GeometryRebindDecisionTest(unittest.TestCase):
+    def test_missing_output_rebinds_immediately(self):
+        rebind, nxt = geometry_rebind_decision("a", None, None)
+        self.assertTrue(rebind)
+        self.assertIsNone(nxt)
+
+    def test_unchanged_geometry_does_not_rebind(self):
+        rebind, nxt = geometry_rebind_decision("a", "b", "a")
+        self.assertFalse(rebind)
+        self.assertIsNone(nxt)
+
+    def test_one_new_sample_waits(self):
+        rebind, nxt = geometry_rebind_decision("a", None, "b")
+        self.assertFalse(rebind)
+        self.assertEqual(nxt, "b")
+
+    def test_second_matching_sample_rebinds(self):
+        rebind, nxt = geometry_rebind_decision("a", "b", "b")
+        self.assertTrue(rebind)
+        self.assertIsNone(nxt)
+
+    def test_two_different_samples_keep_waiting(self):
+        rebind, nxt = geometry_rebind_decision("a", "b", "c")
+        self.assertFalse(rebind)
+        self.assertEqual(nxt, "c")
 
 
 if __name__ == "__main__":

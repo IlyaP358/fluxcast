@@ -28,6 +28,7 @@ from ..modes import (
     _selected_video_format,
 )
 from ..net import _netdev_tx_bytes, _safe_source_port, harden_rtsp_socket
+from ..outputs import geometry_rebind_decision, monitor_fingerprint
 from ..p2p.usb_dedicated import mark_p2p_persistent_ok
 from .message import (
     RTSPMessage, _parse_parameters, _parse_rtp_ports,
@@ -53,6 +54,7 @@ class _WFDRTSPHandler(socketserver.StreamRequestHandler):
         self.sink_video_format: Optional[WFDVideoFormat] = None
         self.negotiated_no_audio = False
         self.negotiated_lpcm = False
+        self._geom_candidate: Optional[str] = None
         self.m3_sent = False
         self.media: Optional[WFDMediaPipeline] = None
         self.connected_at = time.monotonic()
@@ -700,8 +702,22 @@ class _WFDRTSPHandler(socketserver.StreamRequestHandler):
 
         if states and all(proc.poll() is None for proc in media.processes):
             self._unhealthy_probe_streak = 0
-            # Rebind when capture output geometry changed (PIDs may still run).
-            if getattr(media, "capture_geometry_drifted", lambda: False)():
+            # A single sample during a modeset is the 960x540 grab. Rebind
+            # only after the new geometry is the same on two probes. A
+            # missing output still rebinds immediately.
+            name = media.capture_monitor_name() if hasattr(media, "capture_monitor_name") else None
+            sample = monitor_fingerprint(name) if name else None
+            if name and sample is None:
+                rebind, self._geom_candidate = True, None
+            elif name:
+                rebind, self._geom_candidate = geometry_rebind_decision(
+                    getattr(media, "capture_geometry_fp", None),
+                    self._geom_candidate,
+                    sample,
+                )
+            else:
+                rebind = False
+            if rebind and name:
                 print(
                     "[FluxCast WFD Media] Capture output geometry changed; "
                     "rebinding desktop capture"

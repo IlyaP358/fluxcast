@@ -103,6 +103,26 @@ def _scale_from_mon(mon: dict) -> float:
         return 1.0
 
 
+def geometry_rebind_decision(
+    stored: Optional[str],
+    candidate: Optional[str],
+    sample: Optional[str],
+) -> tuple[bool, Optional[str]]:
+    """Decide whether a geometry sample should restart capture.
+
+    A missing output rebinds immediately. A new size or position must be
+    seen twice, the same both times, and different from the fingerprint
+    stored at the last bind. One sample taken mid-modeset is not enough.
+    """
+    if sample is None:
+        return True, None
+    if stored and sample == stored:
+        return False, None
+    if candidate is not None and sample == candidate:
+        return True, None
+    return False, sample
+
+
 def monitor_fingerprint(monitor_name: str) -> Optional[str]:
     """Return name|w|h|refresh|scale|x|y for a compositor output, or None."""
     if not monitor_name:
