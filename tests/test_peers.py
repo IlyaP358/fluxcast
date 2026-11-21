@@ -253,6 +253,22 @@ class WpaCliScanCapabilityTest(unittest.TestCase):
              mock.patch.object(peers.time, "sleep"):
             return peers.active_scan(interface="wlan0", timeout=1)
 
+    def test_empty_p2p_peers_is_no_peers_not_a_crash(self):
+        """wpa_cli exits 255 with no text when the peer list is empty."""
+        def fake_run(cmd, **kwargs):
+            from subprocess import CompletedProcess
+            if "p2p_peers" in cmd:
+                return CompletedProcess(cmd, 255, stdout="", stderr="")
+            return CompletedProcess(cmd, 0, stdout="OK\n", stderr="")
+
+        with mock.patch.object(peers, "_nm_scan",
+                               side_effect=WFDNotReady("no NM in this test")), \
+             mock.patch.object(peers, "_run", side_effect=fake_run), \
+             mock.patch.object(peers.shutil, "which", return_value="/usr/bin/wpa_cli"), \
+             mock.patch.object(peers.time, "sleep"):
+            found = peers.active_scan(interface="wlan0", timeout=1)
+        self.assertEqual(found, [])
+
     def test_peer_without_wfd_fields_is_not_capable(self):
         found = self._scan_with_details("device_name=HL-L2350DW\npri_dev_type=3-0050F204-1\n")
         self.assertEqual(len(found), 1)

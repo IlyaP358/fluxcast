@@ -290,7 +290,12 @@ def _wpa_cli_scan(interface: Optional[str] = None, timeout: int = 15) -> list[WF
             pass
 
     if peers_result.returncode != 0:
-        raise WFDNotReady((peers_result.stderr or peers_result.stdout).strip())
+        # wpa_cli p2p_peers exits 255 with no text when P2P_PEER FIRST
+        # answers FAIL, which is an empty peer list, not a broken socket.
+        err = (peers_result.stderr or peers_result.stdout or "").strip()
+        if err and err != "FAIL":
+            raise WFDNotReady(err)
+        return []
 
     peers = []
     for raw in peers_result.stdout.splitlines():

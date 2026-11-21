@@ -23,7 +23,10 @@ from .p2p.nm import (
 from .p2p.peers import _scan_and_select
 from .p2p.usb_dedicated import needs_dedicated_wpa
 from .privileged import prime_privileged
-from .p2p.wpas import connect_via_wpa_supplicant, release_wpa_supplicant_connection
+from .p2p.wpas import (
+    connect_via_wpa_supplicant, enable_wifi_display, revive_p2p_search,
+    release_wpa_supplicant_connection,
+)
 from .probe import _active_rtsp_probe
 from .rtsp.rtsp_server import WFDRTSPServer
 
@@ -129,6 +132,13 @@ def start_experimental_backend(args) -> None:
             )
         else:
             _set_p2p_device_name(args.wfd_interface)
+            # After a group ends, this adapter cannot leave its channel
+            # (nl80211 "Network is down") until P2P is toggled.
+            revive_p2p_search(args.wfd_interface)
+            # A Miracast sink answers a P2P probe that carries the WFD IE.
+            # wifi_display stayed 0 until connect, which is after this scan,
+            # so the stick never appeared in the peer list.
+            enable_wifi_display(args.wfd_interface, WFD_RTSP_PORT)
 
         peer = _scan_and_select(
             args.wfd_interface,

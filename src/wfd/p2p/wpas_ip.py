@@ -388,11 +388,15 @@ def _run_as_go(iface: str, peer_mac: str, physical_iface: Optional[str] = None,
             f"[FluxCast WFD] Waiting up to {remaining:.0f}s for DHCP lease "
             f"from {peer_mac}..."
         )
+        # Look at the log early. The sink often DHCPs from its interface
+        # MAC, which is not the P2P device address. Waiting out the whole
+        # timeout first leaves no time to allow that MAC.
         t0 = time.monotonic()
+        first_slice = min(remaining, 8.0) if attempt == 0 else remaining
         peer_ip = _wait_for_lease(
             lease_file,
             peer_mac,
-            remaining,
+            first_slice,
             dnsmasq_log=dnsmasq_log,
             extra_macs=extra,
         )
@@ -406,7 +410,20 @@ def _run_as_go(iface: str, peer_mac: str, physical_iface: Optional[str] = None,
         refused = _macs_refused_in_log(log)
         new_macs = [m for m in refused if m not in host_macs]
         stale = bool(refused) and not new_macs and attempt == 0
-        if remaining < 8 or not (new_macs or stale):
+        if not (new_macs or stale):
+            if remaining < 1:
+                break
+            t1 = time.monotonic()
+            peer_ip = _wait_for_lease(
+                lease_file,
+                peer_mac,
+                remaining,
+                dnsmasq_log=dnsmasq_log,
+                extra_macs=extra,
+            )
+            remaining -= time.monotonic() - t1
+            break
+        if remaining < 8:
             break
         if new_macs:
             print(

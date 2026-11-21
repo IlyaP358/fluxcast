@@ -95,6 +95,22 @@ def _set_wfd_ies(rtsp_port: int) -> None:
         )
 
 
+def revive_p2p_search(physical_iface: Optional[str]) -> None:
+    """Make P2P search work again after a group teardown.
+
+    On this Intel adapter, remain-on-channel then fails with
+    "Network is down" and every find returns an empty peer list.
+    Toggling p2p_disabled restores search and leaves the STA associated.
+    """
+    if not physical_iface:
+        return
+    for value in ("1", "0"):
+        run_privileged(
+            ["wpa_cli", "-i", physical_iface, "set", "p2p_disabled", value],
+            timeout=5.0,
+        )
+
+
 def enable_wifi_display(physical_iface: Optional[str], rtsp_port: int) -> None:
     """Turn on wpa ``wifi_display`` + WFD subelements on the P2P ifaces.
 
@@ -452,6 +468,16 @@ def peer_oper_or_listen_mhz(physical_iface: Optional[str], peer_mac: str) -> int
     return 0
 
 
+def _mhz_to_simple_channel(mhz: int) -> Optional[int]:
+    """Social 2.4 GHz and the common non-DFS 5 GHz primaries."""
+    table = {
+        2412: 1, 2437: 6, 2462: 11,
+        5180: 36, 5200: 40, 5220: 44, 5240: 48,
+        5745: 149, 5765: 153, 5785: 157, 5805: 161, 5825: 165,
+    }
+    return table.get(int(mhz))
+
+
 def should_force_connect_freq(force_mhz: int, peer_mhz: int) -> bool:
     """SCC-force only when the peer already lives on that primary.
 
@@ -596,13 +622,26 @@ def connect_via_wpa_supplicant(interface: Optional[str], peer_mac: str,
             sta_shared = iface_is_sta_uplink(physical_iface or "")
         except Exception:
             sta_shared = False
-        if sta_shared and force_freq:
+        if sta_shared and force_freq and should_force_connect_freq(force_freq, peer_mhz):
             print(
                 f"[FluxCast WFD] STA-shared wpas: pinning P2P to {force_freq} MHz "
                 f"(SCC with uplink). Peer listen/oper {peer_mhz or '?'} MHz "
-                "would FREQ_CONFLICT and DEAUTH the group."
+                "is that same channel."
             )
             _set_p2p_oper_channel(interface, p2p_channel)
+        elif sta_shared and force_freq and peer_mhz:
+            # freq=5220 is rejected with FAIL-CHANNEL-UNSUPPORTED when the
+            # peer is listening on 2437: that frequency is not a supported
+            # P2P channel for this connect. Negotiate on the peer's channel.
+            print(
+                f"[FluxCast WFD] Not pinning P2P to {force_freq} MHz; "
+                f"peer listen/oper is {peer_mhz} MHz "
+                "(forced STA channel is not supported for this connect)."
+            )
+            peer_ch = _mhz_to_simple_channel(peer_mhz)
+            if peer_ch is not None:
+                _set_p2p_oper_channel(interface, peer_ch)
+            force_freq = None
         elif force_freq is not None and not should_force_connect_freq(force_freq, peer_mhz):
             print(
                 f"[FluxCast WFD] Not forcing {force_freq} MHz; "
