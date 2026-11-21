@@ -9,11 +9,14 @@ be patched at runtime --- hence this pure-Python muxer.
 
 from __future__ import annotations
 
+import array
 import gc
 import logging
+import os
 import queue
 import socket
 import struct
+import sys
 import threading
 import time
 from typing import Optional
@@ -84,6 +87,23 @@ RTP_MAX_PAYLOAD = 1316 # 7 × 188 bytes
 # ticks. The 100 ms lead keeps PTS ahead of PCR without stepping the clock.
 PROGRAM_LEAD_90K = 9000
 AUDIO_AU_TICKS = 900
+# One access unit is 10 ms. The FIFO target is 20 ms. The cap is only a
+# safety valve: trimming is a cut, so it sits at 1 s, past scheduling jitter.
+AUDIO_FIFO_TARGET_FRAMES = 960
+AUDIO_FIFO_CAP_FRAMES = 48_000
+# Steady steer. ±200 ppm covers the null-sink clock.
+AUDIO_RATIO_PPM = 200
+# A mux stall leaves PTS behind the program clock. Catch up by stretching,
+# up to 2%, instead of splicing. 2% is a short pitch change, not a dropout.
+AUDIO_CATCHUP_PPM = 20_000
+# Rejoin only when capture has produced nothing for a full second.
+AUDIO_REJOIN_LATE_AUS = 100
+# One drain must not emit an unbounded stall as silence.
+AUDIO_PULL_MAX = 24
+# A wakeup this far behind the frame slot is a stall, not a late picture.
+# Keep the newest access unit only when it is an IDR; otherwise drop until
+# the next one. Do not restart the capture process for this.
+LATE_VIDEO_JITTER_MS = 40.0
 LPCM_SAMPLES_PER_AU = LPCM_AUS_PER_PES * LPCM_FRAMES_PER_AU  # 480
 PTS_MASK = 0x1FFFFFFFF
 
@@ -472,6 +492,209 @@ class LPCMAudioPacker:
         return out
 
 
+# id(clock) → monotonic ns of the last captured chunk. Kept off the
+# instance so a clock created before this field existed can still use it.
+_AUDIO_PUSH_NS: dict[int, int] = {}
+
+
+class LPCMAudioClock:
+    """Emit one LPCM access unit per 10 ms step of the program clock.
+
+    PTS is ``N × 900`` ticks, where N is the PCR step plus the program
+    lead. Samples sit in a FIFO and are read with a fractional index.
+    The read rate follows the FIFO level. A capture clock that is not
+    the monotonic clock stays inside ±200 ppm. When the mux wakes up
+    late, the same read stretches by up to 2% so the timestamps catch
+    the program clock without a splice. A discontinuity is set when the
+    FIFO is trimmed at the 1 s cap, or when capture has been dry for a
+    full second.
+    """
+
+    __slots__ = (
+        "_buf",
+        "_read",
+        "_next_au",
+        "_underflow",
+        "_discontinuity",
+        "frames_dropped",
+        "_lock",
+        "_trim_logs",
+    )
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self._read = 0.0
+        self._next_au: Optional[int] = None
+        self._underflow = False
+        self._discontinuity = False
+        self.frames_dropped = 0
+        self._trim_logs = 0
+        self._lock = threading.Lock()
+        _AUDIO_PUSH_NS[id(self)] = 0
+
+    def level_frames(self) -> float:
+        return (len(self._buf) // LPCM_FRAME_BYTES) - self._read
+
+    def push(self, pcm: bytes) -> None:
+        odd = len(pcm) % LPCM_FRAME_BYTES
+        if odd:
+            pcm = pcm[: len(pcm) - odd]
+        if not pcm:
+            return
+        with self._lock:
+            _AUDIO_PUSH_NS[id(self)] = time.monotonic_ns()
+            self._buf.extend(pcm)
+            extra = self.level_frames() - AUDIO_FIFO_CAP_FRAMES
+            if extra > 0:
+                drop = int(extra + (AUDIO_FIFO_CAP_FRAMES - AUDIO_FIFO_TARGET_FRAMES))
+                self._discard_oldest(drop)
+                self._discontinuity = True
+                self.frames_dropped += drop
+                self._trim_logs += 1
+                if self._trim_logs == 1 or self._trim_logs % 250 == 0:
+                    log.warning(
+                        "LPCM audio fifo over cap; dropped oldest (%d frames)",
+                        self.frames_dropped,
+                    )
+
+    def pull(self, pcr_90k: int) -> list[tuple[int, bytes, bool]]:
+        """Return (pts, pcm body, discontinuity) for each due access unit."""
+        with self._lock:
+            due = (int(pcr_90k) + PROGRAM_LEAD_90K) // AUDIO_AU_TICKS
+            if self._next_au is None:
+                if self.level_frames() < AUDIO_FIFO_TARGET_FRAMES:
+                    return []
+                self._next_au = due
+                self._discontinuity = True
+            out: list[tuple[int, bytes, bool]] = []
+            emitted = 0
+            while self._next_au <= due and emitted < AUDIO_PULL_MAX:
+                late = due - self._next_au
+                body = self._read_au(self._ratio(late))
+                if body is None:
+                    # A scheduling stall keeps this access unit's place
+                    # in line. Rejoin only after capture itself has been
+                    # silent for a full second.
+                    idle_ns = time.monotonic_ns() - _AUDIO_PUSH_NS.get(id(self), 0)
+                    if (
+                        idle_ns >= 1_000_000_000
+                        and late >= AUDIO_REJOIN_LATE_AUS
+                        and self.level_frames() < LPCM_SAMPLES_PER_AU
+                    ):
+                        if not self._underflow:
+                            log.warning(
+                                "LPCM audio fifo underflow; rejoining PCR"
+                            )
+                        self._underflow = True
+                        self._next_au = None
+                        self._discontinuity = True
+                    break
+                discont = self._discontinuity
+                self._discontinuity = False
+                if self._underflow:
+                    discont = True
+                    self._underflow = False
+                pts = (self._next_au * AUDIO_AU_TICKS) & PTS_MASK
+                self._next_au += 1
+                emitted += 1
+                out.append((pts, body, discont))
+            return out
+
+    def _ratio(self, late_aus: int = 0) -> float:
+        target = AUDIO_FIFO_TARGET_FRAMES
+        err = (self.level_frames() - target) / target
+        ppm = err * AUDIO_RATIO_PPM
+        if ppm > AUDIO_RATIO_PPM:
+            ppm = float(AUDIO_RATIO_PPM)
+        elif ppm < -AUDIO_RATIO_PPM:
+            ppm = float(-AUDIO_RATIO_PPM)
+        # Behind the program clock and short on samples: stretch so the
+        # next units cover the gap. Ahead of the target level: speed up
+        # the drain, past the gentle 200 ppm, so a stall does not sit
+        # in the buffer until the cap trim cuts it.
+        if late_aus > 2 and err < 0:
+            catch = min(float(AUDIO_CATCHUP_PPM), (late_aus - 2) * 2_000.0)
+            ppm -= catch
+        elif err > 1:
+            ppm += min(float(AUDIO_CATCHUP_PPM), (err - 1) * 2_000.0)
+        if ppm > AUDIO_CATCHUP_PPM:
+            ppm = float(AUDIO_CATCHUP_PPM)
+        elif ppm < -AUDIO_CATCHUP_PPM:
+            ppm = float(-AUDIO_CATCHUP_PPM)
+        return 1.0 + ppm * 1e-6
+
+    def _discard_oldest(self, frames: int) -> None:
+        avail = int(self.level_frames())
+        if frames > avail:
+            frames = avail
+        if frames <= 0:
+            return
+        self._read += frames
+        self._compact()
+
+    def _compact(self) -> None:
+        whole = int(self._read)
+        if whole <= 0:
+            return
+        nbytes = whole * LPCM_FRAME_BYTES
+        if nbytes > len(self._buf):
+            nbytes = len(self._buf) - (len(self._buf) % LPCM_FRAME_BYTES)
+        del self._buf[:nbytes]
+        self._read -= nbytes // LPCM_FRAME_BYTES
+
+    def _read_au(self, ratio: float) -> Optional[bytes]:
+        n = LPCM_SAMPLES_PER_AU
+        start = self._read
+        # Steady state is one source frame per output frame. Copy it.
+        # The interpolate loop is only for the catch-up stretch.
+        if abs(ratio - 1.0) < 1e-9 and start == int(start):
+            origin = int(start)
+            nframes = len(self._buf) // LPCM_FRAME_BYTES
+            if origin + n > nframes:
+                return None
+            byte0 = origin * LPCM_FRAME_BYTES
+            body = bytes(self._buf[byte0 : byte0 + n * LPCM_FRAME_BYTES])
+            self._read = origin + n
+            self._compact()
+            return body
+        end = start + (n - 1) * ratio
+        last = int(end)
+        if end > last:
+            last += 1
+        nframes = len(self._buf) // LPCM_FRAME_BYTES
+        if last >= nframes:
+            return None
+        first = int(start)
+        raw = self._buf[first * LPCM_FRAME_BYTES : (last + 1) * LPCM_FRAME_BYTES]
+        samples = array.array("h")
+        samples.frombytes(raw)
+        if sys.byteorder == "little":
+            samples.byteswap()
+        out = array.array("h", [0]) * (n * 2)
+        for i in range(n):
+            pos = start + i * ratio
+            i0 = int(pos) - first
+            frac = pos - int(pos)
+            if frac == 0.0:
+                out[2 * i] = samples[2 * i0]
+                out[2 * i + 1] = samples[2 * i0 + 1]
+                continue
+            for c in (0, 1):
+                s0 = int(samples[2 * i0 + c])
+                s1 = int(samples[2 * i0 + 2 + c])
+                sm = int(round(s0 + frac * (s1 - s0)))
+                if sm > 32767:
+                    sm = 32767
+                elif sm < -32768:
+                    sm = -32768
+                out[2 * i + c] = sm
+        if sys.byteorder == "little":
+            out.byteswap()
+        self._read = start + n * ratio
+        self._compact()
+        return out.tobytes()
+
+
 # ─────────────────────────── Main muxer class ────────────────────────────────
 class WFDLPCMMuxer:
     """
@@ -525,7 +748,7 @@ class WFDLPCMMuxer:
                 ) from exc
         self._rtp    = _RTPFramer()
         self._running = False
-        self._audio_packer = LPCMAudioPacker()
+        self._audio_clock = LPCMAudioClock()
         self.udp_send_failures: int = 0
 
         # Continuity counters (mutable lists so helpers can mutate in-place)
@@ -540,30 +763,28 @@ class WFDLPCMMuxer:
         # A blocking put froze vah264enc, so a full queue returns immediately.
         self._drop_until_idr = False
         self._video_q: queue.Queue = queue.Queue(maxsize=max(2, self._fps // 10))
-        # ~240 ms at 10 ms / 1920-byte AU. Full → drop-oldest (not new) so
-        # PTS/PCR cannot drift tens of seconds; dropping new left the sink
-        # playing stale LPCM until it went unintelligible.
-        self._audio_q: queue.Queue = queue.Queue(maxsize=24)
+        # Audio is a 20 ms FIFO read on the program clock. See LPCMAudioClock.
 
         self._video_pipeline = None
         self._audio_pipeline = None
         self._mux_thread: Optional[threading.Thread] = None
+        self._audio_thread: Optional[threading.Thread] = None
+        self._send_lock = threading.Lock()
+        self._on_audio_dry = None
+        self._audio_dry_fired = False
 
         # Public stats — read from outside for monitoring/tests
         self.frames_sent: int = 0
         self.frames_dropped_video: int = 0
         self.audio_frames_sent: int = 0
-        # PCR, video PTS, and LPCM PTS share this 90 kHz clock.
-        # A late access unit is discarded. discontinuity_indicator is set
-        # only for that discarded unit, not for a silent timestamp nudge.
+        # PCR and both presentation timestamps share this 90 kHz clock.
+        # Audio PTS is the PCR step itself. The FIFO absorbs capture-clock
+        # error, so drift does not move the timestamps.
         self._pcr_90k: int = 0
         self._clock_origin_ns: Optional[int] = None
         self._gst_origin_ns: Optional[int] = None
         self._last_video_pts: Optional[int] = None
         self._video_pts_ns0: Optional[int] = None
-        self._audio_pts_origin: Optional[int] = None
-        self._audio_au_base: Optional[int] = None
-        self._audio_discontinuity = False
         self.audio_chunks_dropped: int = 0
         self.video_frames_dropped_late: int = 0
         self.audio_aus_discarded: int = 0
@@ -675,24 +896,6 @@ class WFDLPCMMuxer:
         self._last_video_pts = pts
         return pts
 
-    def _take_audio_pts(self, frame_index: int) -> Optional[int]:
-        """LPCM PTS on the program grid, one 900-tick step per access unit.
-
-        Returns None when this unit is more than one unit behind the clock.
-        That unit is discarded and the next one carries discontinuity.
-        """
-        au = int(frame_index) // LPCM_SAMPLES_PER_AU
-        grid = AUDIO_AU_TICKS
-        if self._audio_pts_origin is None or self._audio_au_base is None:
-            target = ((self._pcr_90k + PROGRAM_LEAD_90K) // grid) * grid
-            self._audio_pts_origin = target
-            self._audio_au_base = au
-        pts = self._audio_pts_origin + (au - self._audio_au_base) * grid
-        # Do not drop an access unit because the sample clock is behind
-        # PCR. A discarded unit is a click. Queue overflow sets
-        # discontinuity on its own when a chunk is actually not sent.
-        return pts & PTS_MASK
-
     def _revive_socket(self) -> None:
         """Recreate the RTP UDP socket after EBADF / close races during rebind."""
         import errno as _errno
@@ -730,32 +933,64 @@ class WFDLPCMMuxer:
 
     def _send(self, ts_packets: list[bytes]) -> bool:
         """Send RTP. Returns False if the UDP socket is dead (caller should not
-        count the frame as delivered)."""
+        count the frame as delivered).
+
+        Video and audio each have a thread. One lock keeps the shared RTP
+        sequence and the socket in order.
+        """
         if not ts_packets:
             return True
-        if self._sock is None:
-            return False
-        raw = b"".join(ts_packets)
-        ok = True
-        for pkt in self._rtp.frame(raw):
+        with self._send_lock:
+            if self._sock is None:
+                return False
+            raw = b"".join(ts_packets)
+            ok = True
+            for pkt in self._rtp.frame(raw):
+                try:
+                    self._sock.sendto(pkt, self._dest)
+                except OSError as e:
+                    log.warning("UDP send error: %s", e)
+                    ok = False
+                    # EBADF: stop() closed under us, or fd recycled mid-rebind.
+                    if getattr(e, "errno", None) in (9, 1009):  # EBADF
+                        self._revive_socket()
+                    break
+            return ok
+
+    def _coalesce_late_video(
+        self, frame: tuple[bytes, int], jitter_ms: float
+    ) -> Optional[tuple[bytes, int]]:
+        """On a late wakeup, send the newest picture and drop the backlog.
+
+        The capture process stays up. Later pictures are not held for an
+        IDR. Latching that wait froze the sink when wakeups were late as
+        a steady state.
+        """
+        if jitter_ms < LATE_VIDEO_JITTER_MS:
+            return frame
+        newest = frame
+        dropped = 0
+        while True:
             try:
-                self._sock.sendto(pkt, self._dest)
-            except OSError as e:
-                log.warning("UDP send error: %s", e)
-                ok = False
-                # EBADF: stop() closed under us, or fd recycled mid-rebind.
-                if getattr(e, "errno", None) in (9, 1009):  # EBADF
-                    self._revive_socket()
+                newest = self._video_q.get_nowait()
+                dropped += 1
+            except queue.Empty:
                 break
-        return ok
+        if dropped:
+            self.frames_dropped_video += dropped
+            log.warning(
+                "late video wakeup (%.0f ms); kept the newest picture, dropped %d",
+                jitter_ms,
+                dropped,
+            )
+        return newest
 
     def _enqueue_video(self, frame: tuple[bytes, int]) -> None:
         """Hold pictures for the 100 ms lead. Never block the encoder.
 
         A picture that does not fit means the queued P-frames no longer
         form a decodable run. Drop them, and every following non-IDR
-        access unit, until the next IDR. That is the picture the sink
-        can show cleanly.
+        access unit, until the next IDR.
         """
         if self._drop_until_idr:
             if not _au_has_idr(frame[0]):
@@ -786,49 +1021,29 @@ class WFDLPCMMuxer:
         self.frames_dropped_video += 1
 
     def _enqueue_audio(self, pcm: bytes) -> None:
-        try:
-            self._audio_q.put_nowait(pcm)
-            return
-        except queue.Full:
-            pass
-        try:
-            dropped = self._audio_q.get_nowait()
-            self._audio_packer.skip_frames(len(dropped) // LPCM_FRAME_BYTES)
-            self._audio_discontinuity = True
-            self.audio_chunks_dropped += 1
-            if self.audio_chunks_dropped == 1 or self.audio_chunks_dropped % 250 == 0:
-                log.warning(
-                    "LPCM audio queue full; dropped oldest (%d chunks)",
-                    self.audio_chunks_dropped,
-                )
-        except queue.Empty:
-            pass
-        try:
-            self._audio_q.put_nowait(pcm)
-        except queue.Full:
-            self.audio_chunks_dropped += 1
+        self._audio_clock.push(pcm)
+        self.audio_chunks_dropped = self._audio_clock.frames_dropped
 
     def _drain_audio_packets(self) -> list[bytes]:
-        """Return TS packets for any complete LPCM access units."""
-        out: list[bytes] = []
-        while not self._audio_q.empty():
+        """Return TS packets for the access units the program clock is due."""
+        # A process that still has the old queue feeds it into the clock.
+        pending = getattr(self, "_audio_q", None)
+        if pending is not None:
             try:
-                aud_data = self._audio_q.get_nowait()
+                while True:
+                    self._audio_clock.push(pending.get_nowait())
             except queue.Empty:
-                break
-            for aud_payload, frame_index in self._audio_packer.feed(aud_data):
-                discont = self._audio_discontinuity
-                aud_pts_90k = self._take_audio_pts(frame_index)
-                if aud_pts_90k is None:
-                    continue
-                self._audio_discontinuity = False
-                out += _packetize_pes(
-                    PID_AUD, PES_SID_AUDIO, aud_pts_90k,
-                    aud_payload, self._cc_aud,
-                    stuffing=LPCM_PES_STUFFING,
-                    discontinuity=discont,
-                )
-                self.audio_frames_sent += 1
+                pass
+        out: list[bytes] = []
+        for aud_pts_90k, body, discont in self._audio_clock.pull(self._pcr_90k):
+            out += _packetize_pes(
+                PID_AUD, PES_SID_AUDIO, aud_pts_90k,
+                WFD_LPCM_HEADER + body, self._cc_aud,
+                stuffing=LPCM_PES_STUFFING,
+                discontinuity=discont,
+            )
+            self.audio_frames_sent += 1
+        self.audio_chunks_dropped = self._audio_clock.frames_dropped
         return out
 
     def _maybe_psi(self, now: float, force: bool = False) -> list[bytes]:
@@ -848,6 +1063,13 @@ class WFDLPCMMuxer:
 
     def _mux_loop(self) -> None:
         log.info("WFDLPCMMuxer mux loop started → %s:%d", *self._dest)
+
+        # Keep the packet thread ahead of the raw-capture copy when the
+        # machine is busy. A 30 ms stall is an audible audio cut.
+        try:
+            os.nice(-10)
+        except OSError:
+            pass
 
         # Disable GC inside the mux thread to avoid unpredictable pauses mid-packet.
         gc.disable()
@@ -874,13 +1096,8 @@ class WFDLPCMMuxer:
                 now = time.monotonic()
                 if self._clock_origin_ns is None:
                     if not have_video:
-                        # Audio that arrived before the first picture is not
-                        # on the program clock yet. Discard it.
-                        try:
-                            while True:
-                                self._audio_q.get_nowait()
-                        except queue.Empty:
-                            pass
+                        # Samples stay in the FIFO until PCR exists. The
+                        # clock assigns their timestamps from that PCR.
                         continue
                     prev_send_time = now
                     self._last_psi_mono = 0.0
@@ -895,6 +1112,14 @@ class WFDLPCMMuxer:
                         self.pcr_jitter_max_ms = jitter_ms
                     prev_send_time = now
 
+                    kept = self._coalesce_late_video(
+                        (vid_data, vid_pts_ns), jitter_ms
+                    )
+                    if kept is None:
+                        have_video = False
+                    else:
+                        vid_data, vid_pts_ns = kept
+                if have_video:
                     pts_90k = self._video_pts_for_ns(vid_pts_ns)
                     ts_out: list[bytes] = []
                     ts_out += self._maybe_psi(now)
@@ -923,16 +1148,59 @@ class WFDLPCMMuxer:
                         if not self._send(psi):
                             self.udp_send_failures += 1
 
-                # Drain pending audio
-                aud_out = self._drain_audio_packets()
-                if aud_out:
-                    if not self._send(aud_out):
-                        self.udp_send_failures += 1
-
         finally:
             gc.enable()
 
         log.info("WFDLPCMMuxer mux loop stopped")
+
+    def _audio_loop(self) -> None:
+        """Send LPCM on a 10 ms clock. Video queue waits do not delay it."""
+        try:
+            os.nice(-10)
+        except OSError:
+            pass
+        next_deadline = time.monotonic()
+        try:
+            while self._running:
+                next_deadline += 0.01
+                delay = next_deadline - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                else:
+                    next_deadline = time.monotonic()
+                if self._clock_origin_ns is None:
+                    continue
+                self._note_program_clock()
+                aud_out = self._drain_audio_packets()
+                if aud_out:
+                    self._audio_dry_fired = False
+                    if not self._send(aud_out):
+                        self.udp_send_failures += 1
+                else:
+                    self._maybe_restart_audio_capture()
+        finally:
+            log.info("WFDLPCMMuxer audio loop stopped")
+
+    def _maybe_restart_audio_capture(self) -> None:
+        """pw-cat can wedge while the encoder is fine. Restart only that."""
+        if self.audio_frames_sent <= 0 and self._audio_clock._next_au is None:
+            return
+        if self._audio_clock.level_frames() >= LPCM_SAMPLES_PER_AU:
+            return
+        idle_ns = time.monotonic_ns() - _AUDIO_PUSH_NS.get(id(self._audio_clock), 0)
+        if idle_ns < 1_000_000_000:
+            return
+        if self._audio_dry_fired:
+            return
+        callback = self._on_audio_dry
+        if callback is None:
+            return
+        self._audio_dry_fired = True
+        log.warning("LPCM audio capture silent for 1s; restarting pw-cat only")
+        try:
+            callback()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("pw-cat restart failed: %s", exc)
 
     # ── Public API ──
 
@@ -948,7 +1216,10 @@ class WFDLPCMMuxer:
 
         self._mux_thread = threading.Thread(
             target=self._mux_loop, name="WFDLPCMMuxer", daemon=True)
+        self._audio_thread = threading.Thread(
+            target=self._audio_loop, name="WFDLPCMAudio", daemon=True)
         self._mux_thread.start()
+        self._audio_thread.start()
 
         self._video_pipeline.set_state(
             __import__("gi").repository.Gst.State.PLAYING)
@@ -970,6 +1241,8 @@ class WFDLPCMMuxer:
         except Exception:
             pass
 
+        if self._audio_thread:
+            self._audio_thread.join(timeout=2.0)
         if self._mux_thread:
             self._mux_thread.join(timeout=3.0)
             if self._mux_thread.is_alive():

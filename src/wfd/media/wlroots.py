@@ -237,6 +237,13 @@ class WlrootsMixin:
                 "(libx264); skipping engine fallback chain",
                 flush=True,
             )
+        elif engine_lock == "dmabuf":
+            attempts = ["dmabuf"]
+            print(
+                "[FluxCast WFD Media] Mid-session rebind locked to DMA-BUF; "
+                "not falling through to the raw pipe",
+                flush=True,
+            )
         else:
             attempts = capture_encode_attempts(preference)
         last_exc: Exception | None = None
@@ -726,8 +733,8 @@ class WlrootsMixin:
         # pw-cat → S16LE pipe; convert to S16BE for WFD LPCM.
         # do-timestamp is required. Without PTS, audiobuffersplit errors
         # and the audio pipe never prerolls, so the stick gets silence.
-        # drop=false: a dropped appsink buffer splices PCM. Overflow is
-        # handled in WFDLPCMMuxer, which skips the sample clock.
+        # drop=false: a dropped appsink buffer splices PCM. The muxer
+        # resamples a short FIFO onto the program clock instead.
         aud_pipeline = (
             f"fdsrc fd={ar_fd} do-timestamp=true ! "
             "audio/x-raw,format=S16LE,rate=48000,channels=2,"
@@ -773,16 +780,8 @@ class WlrootsMixin:
         os.close(w_fd)
         self._watch_sender_stderr(wf_proc, "wf-recorder-lpcm")
 
-        # pw-cat --target binds the sink .monitor node (S16LE).
-        # media.role=Abstract avoids Pulse stream-restore remapping.
-        aud_cmd = self._lpcm_audio_capture_cmd(audio_monitor)
-        aud_proc = subprocess.Popen(
-            aud_cmd,
-            stdout=aw_fd,
-            stderr=None,
-            pass_fds=(aw_fd,),
-        )
-        os.close(aw_fd)
+        aud_proc = self._spawn_lpcm_pw_cat(audio_monitor, aw_fd)
+        self._arm_lpcm_audio_dry(muxer)
 
         time.sleep(2.0)
         if (
@@ -790,6 +789,8 @@ class WlrootsMixin:
             or aud_proc.poll() is not None
             or not muxer._mux_thread
             or not muxer._mux_thread.is_alive()
+            or not muxer._audio_thread
+            or not muxer._audio_thread.is_alive()
         ):
             muxer.stop()
             for proc in (wf_proc, aud_proc):
@@ -936,6 +937,72 @@ class WlrootsMixin:
                 f"monitor; using {am!r}"
             )
         return am
+
+    def _spawn_lpcm_pw_cat(self, audio_monitor: str, aw_fd: int):
+        """Start pw-cat on the audio pipe and keep a parent dup of the write end.
+
+        The dup stays open across a pw-cat restart so the GStreamer fdsrc
+        does not see end-of-file. Video capture is not touched.
+        """
+        held = os.dup(aw_fd)
+        os.set_inheritable(held, False)
+        self._lpcm_audio_wr = held
+        self._lpcm_audio_monitor = audio_monitor
+        proc = subprocess.Popen(
+            self._lpcm_audio_capture_cmd(audio_monitor),
+            stdout=aw_fd,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(aw_fd,),
+        )
+        os.close(aw_fd)
+        self._lpcm_audio_proc = proc
+        return proc
+
+    def _arm_lpcm_audio_dry(self, muxer) -> None:
+        muxer._on_audio_dry = self.restart_lpcm_audio_capture
+
+    def restart_lpcm_audio_capture(self) -> None:
+        """Replace a silent pw-cat. Leave the encoder, RTSP, and the head up."""
+        lock = getattr(self, "_audio_restart_lock", None)
+        if lock is None:
+            self._audio_restart_lock = threading.Lock()
+            lock = self._audio_restart_lock
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            wr = getattr(self, "_lpcm_audio_wr", None)
+            monitor = getattr(self, "_lpcm_audio_monitor", None)
+            if wr is None or not monitor:
+                print(
+                    "[FluxCast WFD Media] pw-cat restart skipped "
+                    "(no held audio pipe)",
+                    flush=True,
+                )
+                return
+            old = getattr(self, "_lpcm_audio_proc", None)
+            if old is not None and old.poll() is None:
+                old.terminate()
+                try:
+                    old.wait(timeout=0.4)
+                except subprocess.TimeoutExpired:
+                    old.kill()
+            if old is not None and old in self.processes:
+                self.processes.remove(old)
+            proc = subprocess.Popen(
+                self._lpcm_audio_capture_cmd(monitor),
+                stdout=wr,
+                stderr=subprocess.DEVNULL,
+                pass_fds=(wr,),
+            )
+            self._lpcm_audio_proc = proc
+            self.processes.append(proc)
+            print(
+                f"[FluxCast WFD Media] pw-cat restarted pid={proc.pid} "
+                "(video left running)",
+                flush=True,
+            )
+        finally:
+            lock.release()
 
     def _lpcm_audio_capture_cmd(self, audio_monitor: str) -> list[str]:
         """pw-cat (preferred) or parec → S16LE for WFDLPCMMuxer."""
@@ -1154,14 +1221,8 @@ class WlrootsMixin:
         self._watch_sender_stderr(ffmpeg_proc, "ffmpeg-pipe-lpcm")
         self._start_ffmpeg_io_watchdog(ffmpeg_proc)
 
-        aud_cmd = self._lpcm_audio_capture_cmd(audio_monitor)
-        aud_proc = subprocess.Popen(
-            aud_cmd,
-            stdout=aw_fd,
-            stderr=None,
-            pass_fds=(aw_fd,),
-        )
-        os.close(aw_fd)
+        aud_proc = self._spawn_lpcm_pw_cat(audio_monitor, aw_fd)
+        self._arm_lpcm_audio_dry(muxer)
 
         time.sleep(2.0)
         if (
@@ -1170,6 +1231,8 @@ class WlrootsMixin:
             or aud_proc.poll() is not None
             or not muxer._mux_thread
             or not muxer._mux_thread.is_alive()
+            or not muxer._audio_thread
+            or not muxer._audio_thread.is_alive()
         ):
             muxer.stop()
             for proc in (wf_proc, ffmpeg_proc, aud_proc):

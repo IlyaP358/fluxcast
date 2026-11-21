@@ -248,6 +248,10 @@ class WFDMediaPipeline(TestPatternMixin, PortalMixin, X11Mixin, WlrootsMixin):
         self.restarting = True
         self._restart_generation += 1
         gen = self._restart_generation
+        # Hold encode.rate across the rebind and one GOP after it. wf-recorder
+        # reopens the encoder in place when that file changes, which splices
+        # a new rate into the middle of a GOP.
+        self._hold_encode_rate(30.0)
         try:
             if self._portal_gst_cmd is not None and self._portal_pw_fd is not None:
                 for proc in self.processes:
@@ -338,10 +342,13 @@ class WFDMediaPipeline(TestPatternMixin, PortalMixin, X11Mixin, WlrootsMixin):
             # through to pipe on every SIGUSR1 or DMA never sticks.
             sticky = sticky_env or pref == "dmabuf"
             if sticky and (pref == "dmabuf" or last_path == "dmabuf"):
-                self._restart_engine_lock = None
+                # A failed DMA open used to fall through to the raw NV12
+                # pipe in the same restart. That copy is what starved the
+                # muxer. Retry DMA only; the next stall probes again.
+                self._restart_engine_lock = "dmabuf"
                 print(
                     "[FluxCast WFD Media] Mid-session rebind: DMA-BUF sticky "
-                    f"(pref={pref or last_path}) — retrying DMA",
+                    f"(pref={pref or last_path}) — retrying DMA only",
                     flush=True,
                 )
             elif pref == "dmabuf" or last_path == "dmabuf":
@@ -390,7 +397,26 @@ class WFDMediaPipeline(TestPatternMixin, PortalMixin, X11Mixin, WlrootsMixin):
         finally:
             self._restart_engine_lock = None
             self.restarting = False
+            self._hold_encode_rate(self._encode_rate_gop_seconds())
             self._restart_lock.release()
+
+    def _encode_rate_gop_seconds(self) -> float:
+        fps = int(getattr(self.config, "fps", 60) or 60)
+        gop = int(getattr(self.config, "gop", 60) or 60)
+        if fps <= 0:
+            fps = 60
+        return max(1.0, gop / fps)
+
+    def _hold_encode_rate(self, seconds: float) -> None:
+        import time as _time
+        from pathlib import Path
+
+        path = Path.home() / ".local/state" / "omarchy-miracast" / "capture-rebind.until"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{int(_time.time() + seconds)}\n")
+        except OSError as exc:
+            print(f"[FluxCast WFD Media] encode-rate hold skipped: {exc}", flush=True)
 
     def _rtp_output(self) -> str:
         return _rtp_url(self.tv_ip, self.sink_rtp_port, self.config.source_port, self.local_ip)

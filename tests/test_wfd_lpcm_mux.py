@@ -11,11 +11,15 @@ sys.path.insert(0, str(ROOT))
 
 from drivers.wfd_lpcm_mux import (  # noqa: E402
     AUDIO_AU_TICKS,
+    AUDIO_FIFO_CAP_FRAMES,
+    AUDIO_FIFO_TARGET_FRAMES,
+    AUDIO_RATIO_PPM,
     AVC_VIDEO_DESCRIPTOR,
     LPCM_ES_DESCRIPTOR,
     LPCM_FRAME_BYTES,
     LPCM_PCM_BYTES_PER_PES,
     LPCM_SAMPLES_PER_AU,
+    LPCMAudioClock,
     LPCMAudioPacker,
     PID_VID,
     PROGRAM_LEAD_90K,
@@ -142,32 +146,177 @@ class TestProgramClock(unittest.TestCase):
         self.assertEqual(third, first + 450_000)
         self.assertEqual(m.video_frames_dropped_late, 0)
 
-    def test_audio_pts_steps_one_access_unit(self):
-        m = self._muxer()
-        m._pcr_90k = 0
-        first = m._take_audio_pts(0)
-        second = m._take_audio_pts(LPCM_SAMPLES_PER_AU)
-        self.assertEqual(first, PROGRAM_LEAD_90K)
-        self.assertEqual(second - first, AUDIO_AU_TICKS)
-        self.assertFalse(m._audio_discontinuity)
+    def _tone(self, frames: int, start: int = 0) -> bytes:
+        import array
+        import sys
+        samples = array.array("h", [0]) * (frames * 2)
+        for i in range(frames):
+            samples[2 * i] = (start + i) % 20000
+            samples[2 * i + 1] = -((start + i) % 20000)
+        if sys.byteorder == "little":
+            samples.byteswap()
+        return samples.tobytes()
 
-    def test_late_audio_au_is_kept_on_the_grid(self):
-        m = self._muxer()
-        m._pcr_90k = 200_000
-        m._audio_pts_origin = 0
-        m._audio_au_base = 0
-        pts = m._take_audio_pts(0)
-        self.assertEqual(pts, 0)
-        self.assertFalse(m._audio_discontinuity)
-        self.assertEqual(m.audio_aus_discarded, 0)
+    def test_audio_waits_for_prefill_then_locks_to_pcr(self):
+        clock = LPCMAudioClock()
+        short = self._tone(AUDIO_FIFO_TARGET_FRAMES - 1)
+        clock.push(short)
+        self.assertEqual(clock.pull(0), [])
+        clock.push(self._tone(1, start=AUDIO_FIFO_TARGET_FRAMES - 1))
+        aus = clock.pull(0)
+        self.assertEqual(len(aus), 1)
+        pts, body, discont = aus[0]
+        self.assertEqual(pts, PROGRAM_LEAD_90K)
+        self.assertEqual(len(body), LPCM_PCM_BYTES_PER_PES)
+        self.assertTrue(discont)
+        # The same PCR step does not emit another unit.
+        self.assertEqual(clock.pull(0), [])
+        # The next PCR step is the next grid point, with no new hole.
+        nxt = clock.pull(AUDIO_AU_TICKS)
+        self.assertEqual(len(nxt), 1)
+        self.assertEqual(nxt[0][0] - pts, AUDIO_AU_TICKS)
+        self.assertFalse(nxt[0][2])
 
-    def test_discarded_chunk_sets_discontinuity(self):
-        import queue
+    def test_audio_ratio_one_copies_samples(self):
+        clock = LPCMAudioClock()
+        clock.push(self._tone(AUDIO_FIFO_TARGET_FRAMES))
+        # At the target level the steer is zero, so the first unit is a copy.
+        _pts, body, _dis = clock.pull(0)[0]
+        import array
+        import sys
+        got = array.array("h")
+        got.frombytes(body)
+        if sys.byteorder == "little":
+            got.byteswap()
+        self.assertEqual(list(got[:8]), [0, 0, 1, -1, 2, -2, 3, -3])
+
+    def test_slow_capture_clock_stays_on_the_program_grid(self):
+        clock = LPCMAudioClock()
+        clock.push(self._tone(AUDIO_FIFO_TARGET_FRAMES))
+        pcr = 0
+        last = None
+        holes = 0
+        for _ in range(8_000):
+            # ~50 ppm more program time than samples pushed.
+            clock.push(self._tone(LPCM_SAMPLES_PER_AU))
+            pcr += 900.045
+            for pts, _body, discont in clock.pull(int(pcr)):
+                self.assertEqual(pts % AUDIO_AU_TICKS, 0)
+                if last is not None:
+                    self.assertEqual(pts - last, AUDIO_AU_TICKS)
+                last = pts
+                due = (
+                    (int(pcr) + PROGRAM_LEAD_90K) // AUDIO_AU_TICKS
+                ) * AUDIO_AU_TICKS
+                self.assertLessEqual(pts, due)
+                self.assertGreater(pts, due - 2 * AUDIO_AU_TICKS)
+                if discont:
+                    holes += 1
+        self.assertIsNotNone(last)
+        self.assertEqual(holes, 1)  # the lock-in flag only
+        level = clock.level_frames()
+        self.assertGreater(level, LPCM_SAMPLES_PER_AU)
+        self.assertLess(level, AUDIO_FIFO_CAP_FRAMES)
+
+    def test_short_stall_keeps_the_timeline(self):
+        clock = LPCMAudioClock()
+        clock.push(self._tone(AUDIO_FIFO_TARGET_FRAMES))
+        first = clock.pull(0)
+        self.assertEqual(len(first), 1)
+        clock.pull(AUDIO_AU_TICKS)
+        # 100 ms ahead of the samples we have. That is a scheduling
+        # stall, not a dead capture, so the timeline stays put.
+        stalled = clock.pull(10 * AUDIO_AU_TICKS)
+        self.assertEqual(stalled, [])
+        self.assertFalse(clock._discontinuity)
+        clock.push(self._tone(AUDIO_FIFO_TARGET_FRAMES))
+        again = clock.pull(10 * AUDIO_AU_TICKS)
+        self.assertGreaterEqual(len(again), 1)
+        self.assertFalse(again[0][2])
+        self.assertEqual(again[0][0], first[0][0] + 2 * AUDIO_AU_TICKS)
+        self.assertLess(clock._ratio(8), 1.0)
+
+    def test_dead_capture_rejoins_pcr(self):
+        from drivers.wfd_lpcm_mux import AUDIO_REJOIN_LATE_AUS
+
+        clock = LPCMAudioClock()
+        clock.push(self._tone(AUDIO_FIFO_TARGET_FRAMES))
+        first = clock.pull(0)
+        clock.pull(AUDIO_AU_TICKS)
+        pcr = (AUDIO_REJOIN_LATE_AUS + 30) * AUDIO_AU_TICKS
+        from drivers.wfd_lpcm_mux import _AUDIO_PUSH_NS
+
+        _AUDIO_PUSH_NS[id(clock)] = 0
+        missed = clock.pull(pcr)
+        self.assertEqual(missed, [])
+        clock.push(self._tone(AUDIO_FIFO_TARGET_FRAMES))
+        again = clock.pull(pcr)
+        self.assertEqual(len(again), 1)
+        self.assertTrue(again[0][2])
+        self.assertGreater(again[0][0], first[0][0] + AUDIO_AU_TICKS)
+        self.assertNotEqual(again[0][1], bytes(LPCM_PCM_BYTES_PER_PES))
+
+    def test_on_time_video_keeps_its_place_in_the_queue(self):
+        pframe = b"\x00\x00\x00\x01\x41\x00"
         m = self._muxer()
-        m._audio_q = queue.Queue(maxsize=1)
-        m._enqueue_audio(b"\x00" * LPCM_FRAME_BYTES)
-        m._enqueue_audio(b"\x11" * LPCM_FRAME_BYTES)
-        self.assertTrue(m._audio_discontinuity)
+        m._video_q.put((pframe, 2))
+        kept = m._coalesce_late_video((pframe, 1), 5.0)
+        self.assertEqual(kept[1], 1)
+        self.assertEqual(m._video_q.qsize(), 1)
+        self.assertFalse(m._drop_until_idr)
+
+    def test_late_video_wakeup_keeps_the_newest_picture(self):
+        pframe = b"\x00\x00\x00\x01\x41\x00"
+        idr = b"\x00\x00\x00\x01\x65\x88"
+        m = self._muxer()
+        m._video_q.put((idr, 2))
+        m._video_q.put((pframe, 3))
+        kept = m._coalesce_late_video((pframe, 1), 80.0)
+        self.assertEqual(kept[1], 3)
+        self.assertFalse(m._drop_until_idr)
+        self.assertEqual(m.frames_dropped_video, 2)
+        self.assertTrue(m._video_q.empty())
+        m._enqueue_video((pframe, 4))
+        self.assertEqual(m._video_q.get_nowait()[1], 4)
+
+    def test_audio_dry_restarts_pw_cat_once_while_samples_are_absent(self):
+        from drivers.wfd_lpcm_mux import _AUDIO_PUSH_NS
+
+        m = self._muxer()
+        fired = []
+        m._on_audio_dry = lambda: fired.append("pw-cat")
+        m.audio_frames_sent = 10
+        _AUDIO_PUSH_NS[id(m._audio_clock)] = 0
+        m._maybe_restart_audio_capture()
+        m._maybe_restart_audio_capture()
+        self.assertEqual(fired, ["pw-cat"])
+        _AUDIO_PUSH_NS[id(m._audio_clock)] = 10**18
+        m._audio_dry_fired = False
+        m._maybe_restart_audio_capture()
+        self.assertEqual(fired, ["pw-cat"])
+
+    def test_over_cap_drops_oldest_and_marks_discontinuity(self):
+        clock = LPCMAudioClock()
+        clock.push(self._tone(AUDIO_FIFO_CAP_FRAMES + LPCM_SAMPLES_PER_AU))
+        self.assertLessEqual(clock.level_frames(), AUDIO_FIFO_TARGET_FRAMES + 1)
+        self.assertGreater(clock.frames_dropped, 0)
+        aus = clock.pull(0)
+        self.assertEqual(len(aus), 1)
+        self.assertTrue(aus[0][2])
+        self.assertLess(aus[0][0], AUDIO_RATIO_PPM * 100)
+
+    def test_full_fifo_consumes_faster_than_a_low_one(self):
+        fat = LPCMAudioClock()
+        fat.push(self._tone(AUDIO_FIFO_TARGET_FRAMES * 3))
+        thin = LPCMAudioClock()
+        thin.push(self._tone(AUDIO_FIFO_TARGET_FRAMES))
+        # One extra frame so the thin clock can still emit at a ratio under 1.
+        thin.push(self._tone(2, start=AUDIO_FIFO_TARGET_FRAMES))
+        self.assertGreater(fat._ratio(), 1.0)
+        # Drain the thin clock down near one access unit, where the steer
+        # is negative and an emit still has a sample to interpolate.
+        thin.pull(0)
+        self.assertLess(thin._ratio(), 1.0)
 
     def test_short_ts_packet_uses_adaptation_stuffing(self):
         from drivers.wfd_lpcm_mux import _ts_packet
