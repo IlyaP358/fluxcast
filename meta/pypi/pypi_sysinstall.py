@@ -4,13 +4,34 @@ to their correct system locations, then optionally installs system dependencies.
 
 Usage:
     sudo fluxcast-install-system
+
+After `pip install --user` or inside a virtualenv the script is not on root's
+PATH, so run this file with the interpreter that installed FluxCast instead:
+    sudo /path/to/python /path/to/pypi_sysinstall.py
 """
 import os
+import shlex
 import sys
 import shutil
 import subprocess
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _rerun_command() -> str:
+    """The command to run this installer as root.
+
+    `sudo fluxcast-install-system` fails with "command not found" when FluxCast
+    was installed into a virtualenv or with `pip install --user`, because the
+    script is not on root's PATH. Running this file by absolute path with the
+    current interpreter works in every case, including a user-site install:
+    root's Python would not find the module under the invoking user's home, but
+    this file only uses the standard library.
+    """
+    return "sudo {} {}".format(
+        shlex.quote(sys.executable), shlex.quote(os.path.abspath(__file__))
+    )
+
 
 _FILES = [
     (
@@ -131,7 +152,7 @@ def _install_deps() -> None:
         print("  NOTE: ffmpeg, gstreamer1-libav and gstreamer1-plugins-ugly require RPM Fusion.")
         print("  To enable RPM Fusion, run first:")
         print("    sudo dnf install https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm")
-        print("  Then re-run: sudo fluxcast-install-system")
+        print(f"  Then re-run: {_rerun_command()}")
         print("  Installing available packages now (RPM Fusion packages will be skipped)...")
 
     print()
@@ -186,7 +207,7 @@ def main() -> None:
     if os.geteuid() != 0:
         sys.exit(
             "Error: fluxcast-install-system must be run as root.\n"
-            "Try: sudo fluxcast-install-system"
+            f"Try: {_rerun_command()}"
         )
 
     print("Installing FluxCast system integration files...")
