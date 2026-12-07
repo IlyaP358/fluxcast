@@ -182,7 +182,10 @@ class _WFDRTSPHandler(socketserver.StreamRequestHandler):
             f"CSeq: {cseq}",
         ]
         if headers and "Session" in headers:
-            output.append(f"Session: {headers['Session']}")
+            # timeout belongs to the server's SETUP response, not to later
+            # client requests such as M16 keepalives (RFC 2326 section 12.37).
+            session_id = str(headers["Session"]).split(";", 1)[0]
+            output.append(f"Session: {session_id}")
         for key, value in (headers or {}).items():
             if key == "Session":
                 continue
