@@ -848,3 +848,26 @@ class P2pSlotCheckTest(unittest.TestCase):
         self.assertTrue(report.wfd_candidate)
         self.assertIn("no free slot", report.summary)
         self.assertIn(diagnostics._P2P_SLOT_CHECK, report.summary)
+
+
+class OptionalProtocolCheckTest(unittest.TestCase):
+    def test_module_present_returns_ok(self):
+        with mock.patch("diagnostics.importlib.util.find_spec", return_value=mock.sentinel.spec):
+            check = diagnostics._optional_protocol_check("pychromecast", "pychromecast", "Cast protocol")
+        self.assertEqual(check.status, diagnostics.STATUS_OK)
+        self.assertEqual(check.name, "pychromecast")
+
+    def test_module_missing_returns_skip(self):
+        with mock.patch("diagnostics.importlib.util.find_spec", return_value=None):
+            check = diagnostics._optional_protocol_check("upnpclient", "upnpclient", "DLNA protocol")
+        self.assertEqual(check.status, diagnostics.STATUS_SKIP)
+        self.assertIn("upnpclient", check.detail)
+        self.assertIn("if you use this protocol", check.detail)
+
+    def test_run_diagnostics_includes_protocol_checks(self):
+        with mock.patch("diagnostics._optional_protocol_check") as protocol_check:
+            protocol_check.return_value = diagnostics.Check("test", diagnostics.STATUS_SKIP, "", "")
+            report = diagnostics.run_diagnostics(skip_firewall=True)
+        calls = [call.args[0] for call in protocol_check.call_args_list]
+        self.assertIn("pychromecast", calls)
+        self.assertIn("upnpclient", calls)

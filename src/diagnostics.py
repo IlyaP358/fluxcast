@@ -282,6 +282,17 @@ def _python_module_check(module: str, purpose: str, required: bool = False) -> C
     )
 
 
+def _optional_protocol_check(module: str, package: str, purpose: str) -> Check:
+    if importlib.util.find_spec(module) is not None:
+        return Check(module, STATUS_OK, purpose, "python module is installed")
+    return Check(
+        module,
+        STATUS_SKIP,
+        purpose,
+        f"not installed; install {package} if you use this protocol",
+    )
+
+
 def _ffmpeg_encoders() -> Check:
     ffmpeg = _first_matching_command(["ffmpeg", "/usr/sbin/ffmpeg"])
     if not ffmpeg:
@@ -1230,6 +1241,8 @@ def run_diagnostics(skip_firewall: bool = False) -> DiagnosticReport:
         _command_check("gst-inspect-1.0", "optional future WFD codec inspection"),
         _portal_gst_elements_check(),
         _python_module_check("dbus_next", "WFD portal capture control plane for KDE/GNOME Wayland"),
+        _optional_protocol_check("pychromecast", "pychromecast", "Chromecast/Cast protocol"),
+        _optional_protocol_check("upnpclient", "upnpclient", "DLNA/UPnP protocol"),
         _ffmpeg_encoders(),
         _display_capture_check(),
         _audio_check(),
