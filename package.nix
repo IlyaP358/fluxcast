@@ -41,7 +41,13 @@ python3.pkgs.buildPythonApplication (finalAttrs: {
     pystray
     pygobject3
     gst-python
+    # The tray's settings/about windows are tkinter UIs; without this the
+    # app starts but every GUI window reports missing tk libraries.
+    tkinter
   ];
+
+  # Build-time guard: fail if tkinter is not importable in the closure.
+  pythonImportsCheck = [ "tkinter" ];
 
   nativeBuildInputs = [
     makeWrapper
