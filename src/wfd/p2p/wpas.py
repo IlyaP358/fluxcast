@@ -174,11 +174,21 @@ def _wait_for_group_interface(before: set[str], timeout: float = 40.0) -> str:
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        new_paths = _list_wpas_interfaces() - before
+        new_paths = sorted(_list_wpas_interfaces() - before)
         for path in new_paths:
             ifname = _wpas_get_string(path, WPA_IFACE, "Ifname", privileged=True)
-            if ifname:
+            if not ifname:
+                continue
+            # A set's iteration order is arbitrary, and the diff can contain
+            # several objects (e.g. a stale p2p-dev or a re-created object for
+            # the physical interface). Only the interface the kernel actually
+            # put into the group reports a P2P-GO/P2P-client type via iw - the
+            # physical interface reports 'managed' and p2p-dev reports
+            # 'P2P-device', so role-based selection is the reliable filter.
+            role = get_p2p_role(ifname)
+            if role in ("P2P-GO", "P2P-client"):
                 return ifname
+            print(f"[FluxCast WFD] Ignoring new wpa interface {path} -> {ifname} (role {role})")
         time.sleep(0.5)
     raise WFDNotReady(
         "Timed out waiting for wpa_supplicant to form the P2P group "
