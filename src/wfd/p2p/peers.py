@@ -150,27 +150,29 @@ def _wpas_dbus_scan(interface: Optional[str], timeout: int) -> list[WFDPeer]:
     iface_path = None
     for path in iface_paths:
         name = _wpas_get_string(path, "fi.w1.wpa_supplicant1.Interface",
-                                "InterfaceName", privileged=True)
-        if interface is None or name == interface:
+                                "Ifname", privileged=True)
+        if interface is not None and name == interface:
+            iface_path = path
+            break
+        if name and name.startswith("p2p-"):
+            continue
+        if interface is None:
             iface_path = path
             break
     if iface_path is None:
         iface_path = iface_paths[0]
 
     display = _wpas_get_string(iface_path, "fi.w1.wpa_supplicant1.Interface",
-                               "InterfaceName", privileged=True) or iface_path
+                               "Ifname", privileged=True) or iface_path
     print(f"[FluxCast WFD] Reading wpa_supplicant D-Bus peers on {display}...")
 
-    # Best-effort Find: dbus-broker may deny method calls to wpa for ordinary
-    # users (only property reads are allowed). The scan NetworkManager just ran
-    # already made wpa_supplicant register peers, so discovery still works.
     find_ok = True
     result = _gdbus_call([
         "--dest", WPA_DEST,
         "--object-path", iface_path,
         "--method", f"{WPA_P2P_IFACE}.Find",
         f"{{'Timeout': <int32 {timeout}>}}",
-    ], timeout=float(timeout) + 3.0)
+    ], timeout=float(timeout) + 3.0, privileged=True)
     if result.returncode != 0 and "AccessDenied" in (result.stdout + result.stderr):
         find_ok = False
         print("[FluxCast WFD] wpa_supplicant method calls denied for this user; "
@@ -223,9 +225,6 @@ def active_scan(interface: Optional[str] = None, timeout: int = 8) -> list[WFDPe
     if peers:
         return peers
 
-    # NetworkManager can leave its WifiP2P Peers property empty on some hosts
-    # even while wpa_supplicant finds and registers the peer. Fall back to
-    # wpa_supplicant's own D-Bus API before giving up.
     try:
         peers = _wpas_dbus_scan(interface=interface, timeout=timeout)
     except Exception as exc:
