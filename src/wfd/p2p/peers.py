@@ -256,6 +256,16 @@ def active_scan(interface: Optional[str] = None, timeout: int = 8) -> list[WFDPe
                 "This usually needs root, a ctrl_interface group, or a "
                 "NetworkManager D-Bus connection path. Raw error: " + error
             )
+        if "No such file" in error or "ctrl_ifname" in error:
+            # NixOS keeps the control interface root-only (and the
+            # wpa_supplicant group is empty by default), so this path can
+            # never work for an ordinary user. Say so instead of surfacing
+            # the raw ctrl_ifname error, which looks like a FluxCast bug.
+            raise WFDNotReady(
+                "No Wi-Fi Direct peers found through D-Bus, and the "
+                "wpa_supplicant control interface is unavailable to this "
+                "user (on NixOS it is root-only). Nothing left to scan."
+            )
         raise WFDNotReady(error)
 
     time.sleep(max(1, timeout))
