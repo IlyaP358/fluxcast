@@ -23,12 +23,9 @@ python3.pkgs.buildPythonApplication (finalAttrs: {
   pname = "fluxcast";
   version = "0.3.1";
 
-  src = fetchFromGitHub {
-    owner = "IlyaP358";
-    repo = "fluxcast";
-    tag = "v${finalAttrs.version}";
-    hash = "sha256-+xvlaDh8kUjWXoz3gLkCkjDBhxjNjaGRqMRyvJlRb0U=";
-  };
+  # Build from this repository's own source: the fork carries all the fixes,
+  # so the package needs no external patches.
+  src = ./.;
 
   pyproject = true;
   build-system = with python3.pkgs; [hatchling];
