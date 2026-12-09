@@ -16,6 +16,26 @@ from .dbus import (
 )
 
 
+def _nm_p2p_peers_empty(path: str) -> bool:
+    """True when NetworkManager's WifiP2P Peers property is an empty array.
+
+    On affected hosts (NixOS with networking.wireless.enableHardening, see
+    nixpkgs#599682) wpa_supplicant finds and registers P2P peers on its own
+    D-Bus, but NetworkManager never relays them: this property stays empty
+    even during an active scan, so connecting through NM is impossible.
+    """
+    try:
+        peers_raw = _nm_get_property(
+            path, "org.freedesktop.NetworkManager.Device.WifiP2P", "Peers"
+        )
+    except Exception:
+        return False
+    try:
+        return not _object_paths(peers_raw)
+    except Exception:
+        return False
+
+
 def _nm_device_summary(path: str) -> str:
     iface = _nm_get_string(path, "org.freedesktop.NetworkManager.Device", "Interface")
     ip_iface = _nm_get_string(path, "org.freedesktop.NetworkManager.Device", "IpInterface")
