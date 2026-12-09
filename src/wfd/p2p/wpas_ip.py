@@ -17,6 +17,7 @@ client, run a real DHCP client (_run_dhcp_client) against the sink's own
 DHCP server.
 """
 
+import glob
 import os
 import re
 import shutil
@@ -46,6 +47,70 @@ def _sudo_run(args: list[str], timeout: float) -> subprocess.CompletedProcess[st
     return subprocess.run(["sudo", *args], capture_output=True, text=True, timeout=timeout)
 
 
+def _dhcp_client_path(name: str) -> Optional[str]:
+    """Locate a DHCP client binary, falling back to a Nix-store glob when it
+    is not on PATH (e.g. not yet in systemPackages). sudo resolves commands
+    against its own secure_path, so callers should pass the absolute path
+    this returns rather than the bare command name.
+    """
+    found = shutil.which(name)
+    if found:
+        return found
+    matches = sorted(glob.glob(f"/nix/store/*{name}-*/bin/{name}"))
+    return matches[-1] if matches else None
+
+
+def _iptables_path() -> Optional[str]:
+    """Locate the iptables binary. sudo resolves commands against its own
+    secure_path, so callers should pass the absolute path this returns rather
+    than the bare command name (iptables is not necessarily on PATH)."""
+    found = shutil.which("iptables")
+    if found:
+        return found
+    matches = sorted(glob.glob("/nix/store/*iptables-*/bin/iptables"))
+    return matches[-1] if matches else None
+
+
+def _open_session_firewall(iface: str) -> None:
+    """Accept inbound traffic on the freshly created P2P group interface.
+
+    The NixOS iptables firewall ends with "drop everything else", and the
+    group-interface name (p2p-wlp8s0-N) is only known once the group forms,
+    so it cannot be pre-ruled in the static firewall config. The sink's
+    DHCPDISCOVER broadcast was therefore dropped at INPUT before dnsmasq ever
+    saw it - confirmed by an AF_PACKET capture during a connect: the
+    DISCOVERs are on the wire but dnsmasq logs none. The P2P group is a
+    dedicated point-to-point link whose only station is the sink, so
+    accepting all inbound on it for the duration of the session is safe and
+    needs no port guessing (it covers DHCP udp 67/68, RTSP tcp 7236 and the
+    media stream). release_ip_config() removes the rule again.
+    """
+    iptables = _iptables_path()
+    if not iptables:
+        print("[FluxCast WFD] Warning: iptables not found - cannot open the "
+              "firewall for the P2P group interface; the sink's DHCP may be "
+              "dropped by the firewall.")
+        return
+    rule = ["-i", iface, "-j", "ACCEPT"]
+    chk = _sudo_run([iptables, "-C", "INPUT", *rule], timeout=5.0)
+    if chk.returncode != 0:
+        add = _sudo_run([iptables, "-I", "INPUT", *rule], timeout=5.0)
+        if add.returncode != 0:
+            print(f"[FluxCast WFD] Warning: could not open the firewall for "
+                  f"{iface}: {(add.stderr or add.stdout).strip()}")
+
+
+def _close_session_firewall(iface: str) -> None:
+    """Remove the per-session firewall rule added by _open_session_firewall()."""
+    iptables = _iptables_path()
+    if not iptables:
+        return
+    try:
+        _sudo_run([iptables, "-D", "INPUT", "-i", iface, "-j", "ACCEPT"], timeout=5.0)
+    except Exception:
+        pass
+
+
 def get_p2p_role(iface: str) -> str:
     """Returns 'P2P-GO', 'P2P-client', or 'unknown'."""
     iw = _find_binary("iw", IW_PATHS) or "iw"
@@ -67,6 +132,9 @@ def configure_ip(iface: str, peer_mac: str, role: str,
     DHCPDISCOVER onto the physical radio instead of the P2P virtual
     interface, so dnsmasq needs to listen there too (see _run_as_go).
     """
+    # Open the firewall for this (dynamically named) group interface before
+    # anything else, so the sink's DHCP/RTSP/media isn't dropped at INPUT.
+    _open_session_firewall(iface)
     if role == "P2P-GO":
         _run_as_go(iface, peer_mac, physical_iface)
     else:
@@ -85,12 +153,15 @@ def release_ip_config(iface: str) -> None:
     client) and hand the interface back to NetworkManager.
     """
     _stop_go_dnsmasq()  # no-op if we were P2P-client, not GO
+    _close_session_firewall(iface)
 
     release_cmd = None
-    if shutil.which("dhcpcd"):
-        release_cmd = ["dhcpcd", "-k", iface]
-    elif shutil.which("dhclient"):
-        release_cmd = ["dhclient", "-r", iface]
+    dhcpcd = _dhcp_client_path("dhcpcd")
+    dhclient = _dhcp_client_path("dhclient")
+    if dhcpcd:
+        release_cmd = [dhcpcd, "-k", iface]
+    elif dhclient:
+        release_cmd = [dhclient, "-r", iface]
     if release_cmd:
         try:
             _sudo_run(release_cmd, timeout=10.0)
@@ -144,35 +215,37 @@ def _run_as_go(iface: str, peer_mac: str, physical_iface: Optional[str] = None,
     _go_dnsmasq_lease_file = lease_file
     dnsmasq_log = f"/tmp/fluxcast-dnsmasq-{iface}.log"
 
-    # dnsmasq is scoped by the sink's MAC address (--dhcp-host + a tagged
-    # --dhcp-range) rather than by interface. This matters for two reasons:
+    # Serve DHCP untagged on the P2P group interface only. The sink's DHCP
+    # frames source from its P2P *group-interface* address, which differs from
+    # the *device* address we discovered it by (e.g. device ba:d8:... but
+    # group-interface b2:d8:...), so MAC-tagging (the old approach) silently
+    # ignored the sink's real DHCP and never leased; an untagged range avoids
+    # depending on knowing the sink's MAC at all.
     #
-    # - Some driver/firmware combinations deliver the sink's DHCPDISCOVER
-    #   broadcast on the physical radio (physical_iface) rather than the
-    #   P2P virtual interface, even though the P2P link is what's actually
-    #   carrying it - so dnsmasq needs to listen on both.
-    # - physical_iface also carries our regular office Wi-Fi traffic, so
-    #   serving DHCP there unconditionally would make this laptop a rogue
-    #   DHCP server for every other device on that network. Scoping by MAC
-    #   means we only ever answer this one specific sink, on whichever
-    #   interface its broadcast happens to land on.
+    # We deliberately do NOT listen on the physical radio: a live packet
+    # capture (AF_PACKET on the group interface during a connect) confirms the
+    # sink's DHCPDISCOVER broadcast lands on the group interface, and the
+    # physical radio is pulled off the office AP for the whole session (it
+    # reports NO-CARRIER/down), so dnsmasq logs "interface wlp8s0 does not
+    # currently exist" and fails to bind the group interface's DHCP socket at
+    # all - the "sockets bound exclusively" line goes missing and the sink's
+    # DISCOVERs are retried ~10x then abandoned.
     #
-    # Note that listing an interface explicitly disables --bind-dynamic's
-    # usual auto-detection for any *other* interface, so once physical_iface
-    # is involved at all, both interfaces need to be named explicitly.
-    dnsmasq_cmd = ["sudo", "dnsmasq", "--no-daemon", "--bind-dynamic",
+    # Critically we must NOT use --bind-dynamic (or --bind-interfaces): those
+    # bind the DHCP socket to the interface's *unicast* address
+    # (192.168.49.1:67), and a socket bound to a specific unicast IP never
+    # receives the sink's DISCOVER broadcast to 255.255.255.255:67. That is
+    # exactly why the earlier group-only --bind-dynamic run logged "sockets
+    # bound exclusively to <iface>" yet still saw zero DHCP. The default mode
+    # binds the wildcard address, so the broadcast IS delivered and answered;
+    # --interface still restricts dnsmasq to this one link (plus loopback), so
+    # there's no rogue-DHCP risk on the office LAN. --log-dhcp keeps any
+    # remaining DHCP behaviour visible.
+    dnsmasq_cmd = ["sudo", "dnsmasq", "--no-daemon",
+                   "--log-dhcp",
                    f"--interface={iface}"]
-    if physical_iface:
-        dnsmasq_cmd.append(f"--interface={physical_iface}")
     dnsmasq_cmd += [
-        # --dhcp-host sets the wfdsink tag on the sink's MAC. The range
-        # must then require that tag (tag:) to actually restrict who's
-        # eligible for it - set:wfdsink here would instead apply the tag
-        # to whoever happens to take an address, which doesn't restrict
-        # anything and would turn physical_iface into an open DHCP server
-        # for every other device on that network.
-        f"--dhcp-host={peer_mac},set:wfdsink",
-        f"--dhcp-range=tag:wfdsink,{WFD_P2P_SUBNET}.2,{WFD_P2P_SUBNET}.254,255.255.255.0,1h",
+        f"--dhcp-range={WFD_P2P_SUBNET}.2,{WFD_P2P_SUBNET}.254,255.255.255.0,1h",
         f"--dhcp-leasefile={lease_file}",
         "--port=0",  # DHCP only, no DNS service on this interface
         "--no-resolv", "--no-hosts",
@@ -223,16 +296,21 @@ def _wait_for_link_running(iface: str, timeout: float) -> bool:
 
 
 def _wait_for_lease(lease_file: str, peer_mac: str, timeout: float) -> Optional[str]:
+    # The P2P group interface is a dedicated link whose only station is the
+    # sink, so the first lease dnsmasq writes is the sink's regardless of which
+    # MAC it sources from (device vs group-interface address). Match peer_mac if
+    # it shows up, otherwise accept the first lease.
     target = peer_mac.lower()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
             with open(lease_file) as f:
-                for line in f:
-                    # dnsmasq.leases format: <expiry> <mac> <ip> <hostname> <client-id>
-                    parts = line.split()
-                    if len(parts) >= 3 and parts[1].lower() == target:
-                        return parts[2]
+                rows = [ln.split() for ln in f if len(ln.split()) >= 3]
+            for parts in rows:
+                if parts[1].lower() == target:
+                    return parts[2]
+            if rows:
+                return rows[0][2]
         except FileNotFoundError:
             pass
         time.sleep(1)
@@ -256,7 +334,9 @@ def _stop_go_dnsmasq() -> None:
 
 def _run_dhcp_client(iface: str, timeout: float = 20.0) -> None:
     print(f"[FluxCast WFD] Requesting DHCP lease on {iface} directly (bypassing NM)...")
-    if shutil.which("dhcpcd"):
+    dhcpcd = _dhcp_client_path("dhcpcd")
+    dhclient = _dhcp_client_path("dhclient")
+    if dhcpcd:
         # No -1 (one-shot): a one-shot run exits immediately once configured,
         # leaving nothing for the later `dhcpcd -U` call (_seed_peer_arp_entry)
         # to query. Running persistently keeps a daemon alive to ask about
@@ -267,18 +347,18 @@ def _run_dhcp_client(iface: str, timeout: float = 20.0) -> None:
         # -G: never install a default route from this lease. This link is to
         # an external, untrusted P2P peer (the sink) - it must never become
         # the machine's route to the internet/office LAN.
-        result = _sudo_run(["dhcpcd", "-G", iface], timeout=timeout + 10.0)
+        result = _sudo_run([dhcpcd, "-G", iface], timeout=timeout + 10.0)
         if result.returncode != 0:
             raise WFDNotReady(
                 f"dhcpcd failed to start on {iface}: {(result.stderr or result.stdout).strip()}"
             )
         if not _wait_for_ipv4(iface, timeout):
             raise WFDNotReady(f"No IPv4 address on {iface} after {timeout:.0f}s.")
-    elif shutil.which("dhclient"):
+    elif dhclient:
         # dhclient has no no-default-route flag; strip any route it installs
         # immediately after. One-shot mode is fine here since
         # _seed_peer_arp_entry only tries dhcpcd -U.
-        result = _sudo_run(["dhclient", "-1", "-v", iface], timeout=timeout + 5.0)
+        result = _sudo_run([dhclient, "-1", "-v", iface], timeout=timeout + 5.0)
         if result.returncode != 0:
             raise WFDNotReady(
                 f"dhclient failed on {iface}: {(result.stderr or result.stdout).strip()}"
@@ -317,9 +397,10 @@ def _seed_peer_arp_entry(iface: str) -> None:
     itself. This ping is what NetworkManager's own connectivity checks did
     for free on the nm.py path.
     """
-    if not shutil.which("dhcpcd"):
+    dhcpcd = _dhcp_client_path("dhcpcd")
+    if not dhcpcd:
         return
-    result = _sudo_run(["dhcpcd", "-U", iface], timeout=5.0)
+    result = _sudo_run([dhcpcd, "-U", iface], timeout=5.0)
     if result.returncode != 0:
         return
     gateway = next(
