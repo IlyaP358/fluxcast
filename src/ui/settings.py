@@ -10,7 +10,7 @@ import subprocess
 import threading
 import tkinter as tk
 from tkinter import font as tkfont
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 
 from PIL import Image, ImageTk
 
@@ -19,6 +19,7 @@ from ui.tray_config import _MODE_OPTIONS, get_config_path
 
 
 def _gsettings_dark():
+    """True/False when the GNOME interface schema answers, None when unknown."""
     for key in ("color-scheme", "gtk-theme"):
         try:
             result = subprocess.run(
@@ -26,10 +27,35 @@ def _gsettings_dark():
                 capture_output=True, text=True, timeout=2,
             )
         except (OSError, subprocess.SubprocessError):
-            return False
+            return None
+        if result.returncode != 0:
+            continue  # schema or key missing; try the next one
         if "dark" in result.stdout.lower():
             return True
-    return False
+        return False
+    return None
+
+
+def _noctalia_dark():
+    """Noctalia keeps its light/dark mode in config.toml under [theme]."""
+    try:
+        with open(os.path.expanduser("~/.config/noctalia/config.toml"),
+                  encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError:
+        return None
+    in_theme = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_theme = stripped[1:-1].strip() == "theme"
+            continue
+        if in_theme and stripped.startswith("mode"):
+            _, _, raw = stripped.partition("=")
+            value = raw.strip().strip('"').lower()
+            if value in ("dark", "light"):
+                return value == "dark"
+    return None
 
 
 def _gtk_prefs():
@@ -48,8 +74,14 @@ def _gtk_prefs():
             theme = cfg.get("Settings", "gtk-theme-name", fallback="")
             if prefer.strip().lower() in ("1", "true", "yes"):
                 dark = True
-            elif theme:
-                dark = "dark" in theme.lower()
+            elif prefer.strip().lower() in ("0", "false", "no"):
+                dark = False
+            elif "dark" in theme.lower():
+                dark = True
+            # A neutral theme name ("adw-gtk3", "Adwaita", ...) says nothing
+            # about light vs dark; leave dark unset and let the other signals
+            # (gsettings, Noctalia, the dark default) decide instead of
+            # guessing light from the name.
 
         if scale == 1.0:
             font = cfg.get("Settings", "gtk-font-name", fallback="")
@@ -64,6 +96,14 @@ def _gtk_prefs():
 
 
 _SCALE, _DARK = _gtk_prefs()
+if _DARK is None:
+    _DARK = _noctalia_dark()
+if _DARK is None:
+    # No desktop theme signal found (no GNOME schema, no GTK config, no
+    # Noctalia config). Default to dark: FluxCast's own windows are dark
+    # and most desktops are. GTK-theme users on a light setup still get
+    # the light palette as soon as a settings.ini or schema is readable.
+    _DARK = True
 
 if _DARK:
     BG = "#1e1e1e"
@@ -84,6 +124,58 @@ _BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _ICON_PATH = os.path.join(_BASE, "assets", "flcast_logo_512x512.png")
 
 _settings_thread = None
+
+
+def _apply_style(root):
+    """Give the ttk widgets a flat, modern look in the app's palette.
+
+    Classic tk widgets render with 1990s bevels under XWayland no matter
+    which colors are set on them; ttk on the cross-platform 'clam' theme
+    is fully styleable and renders flat.
+    """
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except tk.TclError:
+        return
+
+    # The combobox popup is a plain listbox; ttk styles do not reach it.
+    root.option_add("*TCombobox*Listbox.background", FIELD_BG)
+    root.option_add("*TCombobox*Listbox.foreground", TEXT)
+    root.option_add("*TCombobox*Listbox.selectBackground", BORDER)
+    root.option_add("*TCombobox*Listbox.selectForeground", TEXT)
+
+    style.configure("TEntry", fieldbackground=FIELD_BG, foreground=TEXT,
+                    insertcolor=TEXT, bordercolor=BORDER, borderwidth=1,
+                    relief="solid", padding=(6, int(4 * _SCALE)))
+    style.map("TEntry", bordercolor=[("focus", MUTED)],
+              lightcolor=[("focus", MUTED)], darkcolor=[("focus", MUTED)])
+
+    style.configure("TButton", background=BUTTON_BG, foreground=TEXT,
+                    bordercolor=BORDER, borderwidth=1, relief="flat",
+                    focusthickness=0, padding=(12, int(5 * _SCALE)),
+                    font=tkfont.Font(size=int(10 * _SCALE)))
+    style.map("TButton", background=[("active", BORDER), ("pressed", BORDER)])
+
+    style.configure("TCheckbutton", background=BG, foreground=TEXT,
+                    indicatordiameter=int(15 * _SCALE))
+    style.map("TCheckbutton", background=[("active", BG)],
+              foreground=[("active", TEXT)])
+
+    style.configure("TCombobox", fieldbackground=FIELD_BG, background=BUTTON_BG,
+                    foreground=TEXT, arrowcolor=TEXT, bordercolor=BORDER,
+                    lightcolor=BUTTON_BG, darkcolor=BUTTON_BG, borderwidth=1,
+                    padding=(6, int(4 * _SCALE)))
+    style.map("TCombobox", fieldbackground=[("readonly", FIELD_BG)],
+              bordercolor=[("focus", MUTED)],
+              lightcolor=[("focus", MUTED)], darkcolor=[("focus", MUTED)])
+
+    # Thin flat scrollbar: paint the chunky classic arrows with the trough
+    # colour so they disappear, and drop the border.
+    style.configure("TScrollbar", background=MUTED, troughcolor=BG,
+                    bordercolor=BG, arrowcolor=BG, borderwidth=0,
+                    relief="flat", width=int(10 * _SCALE))
+    style.map("TScrollbar", background=[("active", TEXT)])
 
 _TABS = (
     (_l("Miracast (WFD)"), "wfd"),
@@ -284,10 +376,9 @@ class _Section:
                padx=(int(16 * self.scale), 0), pady=(0, int(6 * self.scale)))
 
     def _entry(self, parent, variable, width):
-        return tk.Entry(
+        return ttk.Entry(
             parent, textvariable=variable, width=width, font=self.body,
-            bg=FIELD_BG, fg=TEXT, bd=1, relief="solid",
-            highlightthickness=1, highlightbackground=BORDER, highlightcolor=MUTED,
+            style="TEntry",
         )
 
     def _resolution(self, label, value, hint):
@@ -349,14 +440,11 @@ class _Section:
         holder = self._label(label)
         options = (_UNSET,) + tuple(choices)
         variable = tk.StringVar(value=value if value in choices else _UNSET)
-        menu = tk.OptionMenu(holder, variable, *options)
-        menu.configure(
-            bg=FIELD_BG, fg=TEXT, activebackground=BORDER, activeforeground=TEXT,
-            highlightthickness=1, highlightbackground=BORDER, bd=0, relief="flat",
-            width=18, anchor="w", font=self.body, indicatoron=True,
+        combo = ttk.Combobox(
+            holder, textvariable=variable, values=options, state="readonly",
+            width=16, font=self.body, style="TCombobox",
         )
-        menu["menu"].configure(bg=BG, fg=TEXT, font=self.body, bd=1, relief="solid")
-        menu.pack(side="left")
+        combo.pack(side="left")
         self._hint(hint)
         return lambda: None if variable.get() == _UNSET else variable.get()
 
@@ -365,10 +453,9 @@ class _Section:
         variable = tk.BooleanVar(
             value=str(value).strip().lower() in ("1", "yes", "true", "on")
         )
-        tk.Checkbutton(
-            self.frame, text=label, variable=variable, bg=BG, fg=TEXT, font=self.body,
-            activebackground=BG, activeforeground=TEXT, selectcolor=BG,
-            highlightthickness=0, bd=0, anchor="w", cursor="hand2",
+        ttk.Checkbutton(
+            self.frame, text=label, variable=variable, style="TCheckbutton",
+            cursor="hand2",
         ).grid(row=row, column=0, columnspan=3, sticky="w",
                padx=(int(13 * self.scale), 0), pady=int(2 * self.scale))
         self._hint(hint)
@@ -422,6 +509,7 @@ def _run():
     root.title(_l("FluxCast Settings"))
     root.configure(bg=BG)
     root.resizable(True, True)
+    _apply_style(root)
     try:
         root.attributes("-type", "dialog")
     except tk.TclError:
@@ -487,7 +575,8 @@ def _run():
         holder = tk.Frame(body, bg=BG)
         sections[mode] = holder
         canvas = tk.Canvas(holder, bg=BG, highlightthickness=0, bd=0)
-        bar = tk.Scrollbar(holder, orient="vertical", command=canvas.yview)
+        bar = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview,
+                            style="TScrollbar")
         page = tk.Frame(canvas, bg=BG, padx=int(18 * scale), pady=int(12 * scale))
         window = canvas.create_window((0, 0), window=page, anchor="nw")
         canvas.configure(yscrollcommand=bar.set)
@@ -528,12 +617,7 @@ def _run():
         )
 
     def button(parent, text, command):
-        return tk.Button(
-            parent, text=text, bg=BUTTON_BG, fg=TEXT, font=tab_font,
-            padx=int(14 * scale), pady=int(5 * scale),
-            relief="flat", bd=0, highlightthickness=0, cursor="hand2",
-            activebackground=BORDER, activeforeground=TEXT, command=command,
-        )
+        return ttk.Button(parent, text=text, style="TButton", command=command)
 
     button(footer, _l("Close"), root.destroy).pack(
         side="right", padx=(0, int(14 * scale)), pady=int(10 * scale)
