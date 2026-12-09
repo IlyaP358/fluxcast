@@ -212,5 +212,138 @@ class WpaSupplicantPropertyPrivilegeTest(unittest.TestCase):
         self._assert_no_escalation(run)
 
 
+IFACE_PATH = "/fi/w1/wpa_supplicant1/Interfaces/1"
+PEER_PATH = f"{IFACE_PATH}/Peers/46d244e4372f"
+
+
+class WpasJoinExistingGroupTest(unittest.TestCase):
+    """When the peer is already a P2P Group Owner, Connect() must carry
+    'join': <true> and must NOT include 'go_intent'. GO Negotiation fails
+    silently on most sinks when they are already committed to a group, so the
+    distinction matters for anyone hitting the ScreenBeam / group_capab=0x89
+    case reported in #130 and #136.
+    """
+
+    def _connect_join_call_args(self):
+        """Run _wpas_connect_join and return the gdbus argv list."""
+        with mock.patch.object(dbus, "_run", return_value=_completed()) as run:
+            wpas._wpas_connect_join(IFACE_PATH, PEER_PATH)
+        return run.call_args[0][0]
+
+    def test_join_sends_join_true(self):
+        argv = self._connect_join_call_args()
+        payload = argv[-1]
+        self.assertIn("'join': <true>", payload)
+
+    def test_join_omits_go_intent(self):
+        argv = self._connect_join_call_args()
+        payload = argv[-1]
+        self.assertNotIn("go_intent", payload)
+
+    def test_join_includes_peer_path(self):
+        argv = self._connect_join_call_args()
+        payload = argv[-1]
+        self.assertIn(f"objectpath '{PEER_PATH}'", payload)
+
+    def test_connect_via_wpas_uses_join_when_peer_is_go(self):
+        """connect_via_wpa_supplicant(peer_is_go=True) must call
+        _wpas_connect_join, not _wpas_connect.
+        """
+        iface_list_reply = _completed(
+            stdout=f"(<[objectpath '{IFACE_PATH}']>,)"
+        )
+        peers_reply = _completed(
+            stdout=f"(<[objectpath '{PEER_PATH}']>,)"
+        )
+        # Simulate: _p2p_device_iface_paths, _set_wfd_ies, _find_peers,
+        # _wpas_find_peer_path (Peers Get), _stop_find,
+        # _list_wpas_interfaces (x2), _wpas_connect_join, Ifname Get,
+        # get_p2p_role, configure_ip (run_as_client)
+        run_responses = [
+            iface_list_reply,          # _p2p_device_iface_paths
+            _completed(),              # _set_wfd_ies (WFDIEs Set)
+            _completed(),              # _find_peers (Find)
+            peers_reply,               # _wpas_find_peer_path (Peers Get)
+            _completed(),              # _stop_find
+            iface_list_reply,          # _list_wpas_interfaces before connect
+            _completed(),              # _wpas_connect_join (Connect)
+            _completed(               # _wait_for_group_interface: new Interfaces
+                stdout=f"(<[objectpath '{IFACE_PATH}', "
+                       f"objectpath '{IFACE_PATH}/p2p0']>,)"
+            ),
+            _completed(stdout="(<'p2p-wlan0-0'>,)"),  # Ifname of new iface
+        ]
+
+        with mock.patch.object(dbus, "_run", side_effect=run_responses) as run, \
+                mock.patch.object(device, "_wpas_get_string", return_value="wlan0"), \
+                mock.patch("wfd.p2p.wpas.get_p2p_role", return_value="P2P-CLIENT"), \
+                mock.patch("wfd.p2p.wpas.configure_ip", return_value="192.168.49.5"), \
+                mock.patch("wfd.p2p.wpas._default_wifi_interface", return_value="wlan0"):
+            result = wpas.connect_via_wpa_supplicant(
+                "wlan0", PEER_MAC,
+                peer_is_go=True,
+            )
+
+        self.assertEqual(result, "p2p-wlan0-0")
+        # Find the Connect call and confirm 'join': <true> is present.
+        connect_calls = [
+            c for c in run.call_args_list
+            if f"{wpas.WPA_P2P_IFACE}.Connect" in " ".join(c[0][0])
+        ]
+        self.assertEqual(len(connect_calls), 1)
+        payload = connect_calls[0][0][0][-1]
+        self.assertIn("'join': <true>", payload)
+        self.assertNotIn("go_intent", payload)
+
+    def test_connect_via_wpas_uses_negotiate_when_peer_is_not_go(self):
+        """peer_is_go=False must use the GO Negotiation path (_wpas_connect),
+        not the join path.
+        """
+        iface_list_reply = _completed(
+            stdout=f"(<[objectpath '{IFACE_PATH}']>,)"
+        )
+        peers_reply = _completed(
+            stdout=f"(<[objectpath '{PEER_PATH}']>,)"
+        )
+        run_responses = [
+            iface_list_reply,          # _p2p_device_iface_paths
+            _completed(),              # _set_wfd_ies
+            _completed(),              # _find_peers
+            peers_reply,               # Peers Get
+            _completed(),              # _stop_find
+            _completed(stdout="(<[objectpath 'previous-intent-5']>,)"),  # read GOIntent
+            _completed(),              # Set GOIntent
+            iface_list_reply,          # _list_wpas_interfaces before connect
+            _completed(),              # _wpas_connect (Connect)
+            _completed(
+                stdout=f"(<[objectpath '{IFACE_PATH}', "
+                       f"objectpath '{IFACE_PATH}/p2p0']>,)"
+            ),
+            _completed(stdout="(<'p2p-wlan0-0'>,)"),  # Ifname
+            _completed(stdout="(<uint32 5>,)"),        # restore GOIntent read
+            _completed(),                              # restore GOIntent Set
+        ]
+
+        with mock.patch.object(dbus, "_run", side_effect=run_responses) as run, \
+                mock.patch.object(device, "_wpas_get_string", return_value="wlan0"), \
+                mock.patch("wfd.p2p.wpas.get_p2p_role", return_value="P2P-CLIENT"), \
+                mock.patch("wfd.p2p.wpas.configure_ip", return_value="192.168.49.5"), \
+                mock.patch("wfd.p2p.wpas._default_wifi_interface", return_value="wlan0"):
+            result = wpas.connect_via_wpa_supplicant(
+                "wlan0", PEER_MAC,
+                peer_is_go=False,
+            )
+
+        self.assertEqual(result, "p2p-wlan0-0")
+        connect_calls = [
+            c for c in run.call_args_list
+            if f"{wpas.WPA_P2P_IFACE}.Connect" in " ".join(c[0][0])
+        ]
+        self.assertEqual(len(connect_calls), 1)
+        payload = connect_calls[0][0][0][-1]
+        self.assertNotIn("'join': <true>", payload)
+        self.assertIn("go_intent", payload)
+
+
 if __name__ == "__main__":
     unittest.main()
