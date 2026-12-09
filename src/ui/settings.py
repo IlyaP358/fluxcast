@@ -145,36 +145,41 @@ def _apply_style(root):
     root.option_add("*TCombobox*Listbox.selectBackground", BORDER)
     root.option_add("*TCombobox*Listbox.selectForeground", TEXT)
 
+    # Entries: roomy field with a hairline border that brightens on focus.
     style.configure("TEntry", fieldbackground=FIELD_BG, foreground=TEXT,
                     insertcolor=TEXT, bordercolor=BORDER, borderwidth=1,
-                    relief="solid", padding=(6, int(4 * _SCALE)))
+                    relief="solid", padding=(int(8 * _SCALE), int(5 * _SCALE)))
     style.map("TEntry", bordercolor=[("focus", MUTED)],
               lightcolor=[("focus", MUTED)], darkcolor=[("focus", MUTED)])
 
+    # Buttons: borderless filled pills with hover/press feedback.
     style.configure("TButton", background=BUTTON_BG, foreground=TEXT,
-                    bordercolor=BORDER, borderwidth=1, relief="flat",
-                    focusthickness=0, padding=(12, int(5 * _SCALE)),
+                    borderwidth=0, relief="flat", focusthickness=0,
+                    padding=(int(14 * _SCALE), int(6 * _SCALE)),
                     font=tkfont.Font(size=int(10 * _SCALE)))
-    style.map("TButton", background=[("active", BORDER), ("pressed", BORDER)])
+    style.map("TButton", background=[("active", "#4a4a4a"), ("pressed", "#565656")])
 
+    # Checkboxes: larger indicator, field-coloured box.
     style.configure("TCheckbutton", background=BG, foreground=TEXT,
-                    indicatordiameter=int(15 * _SCALE))
+                    bordercolor=BORDER, indicatordiameter=int(16 * _SCALE),
+                    focuscolor=BG)
     style.map("TCheckbutton", background=[("active", BG)],
               foreground=[("active", TEXT)])
 
+    # Combobox: matches the entry field, arrow tinted like the text.
     style.configure("TCombobox", fieldbackground=FIELD_BG, background=BUTTON_BG,
                     foreground=TEXT, arrowcolor=TEXT, bordercolor=BORDER,
                     lightcolor=BUTTON_BG, darkcolor=BUTTON_BG, borderwidth=1,
-                    padding=(6, int(4 * _SCALE)))
+                    padding=(int(8 * _SCALE), int(5 * _SCALE)))
     style.map("TCombobox", fieldbackground=[("readonly", FIELD_BG)],
+              background=[("active", "#4a4a4a")],
               bordercolor=[("focus", MUTED)],
               lightcolor=[("focus", MUTED)], darkcolor=[("focus", MUTED)])
 
-    # Thin flat scrollbar: paint the chunky classic arrows with the trough
-    # colour so they disappear, and drop the border.
+    # Scrollbar: thin, borderless, no classic grip dots; arrows painted out.
     style.configure("TScrollbar", background=MUTED, troughcolor=BG,
                     bordercolor=BG, arrowcolor=BG, borderwidth=0,
-                    relief="flat", width=int(10 * _SCALE))
+                    relief="flat", width=int(8 * _SCALE), gripcount=0)
     style.map("TScrollbar", background=[("active", TEXT)])
 
 _TABS = (
