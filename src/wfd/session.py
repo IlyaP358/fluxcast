@@ -17,7 +17,10 @@ from .p2p.nm import (
     _wait_for_nm_activation,
 )
 from .p2p.peers import _scan_and_select
-from .p2p.wpas import connect_via_wpa_supplicant, release_wpa_supplicant_connection
+from .p2p.wpas import (
+    _remove_stale_p2p_interfaces, connect_via_wpa_supplicant,
+    release_wpa_supplicant_connection,
+)
 from .probe import _active_rtsp_probe
 from .rtsp.rtsp_server import WFDRTSPServer
 
@@ -89,6 +92,15 @@ def start_experimental_backend(args) -> None:
         )
     else:
         _set_p2p_device_name(args.wfd_interface)
+
+    # A previous failed run can leave its P2P group interface behind, and
+    # adapters allow only one P2P-GO at a time: the leftover squats that
+    # slot, so discovery finds nothing and negotiation times out until the
+    # interface is deleted by hand. Clear stale P2P interfaces before the
+    # scan so a failed run is self-healing. No-op (and no sudo prompt) when
+    # nothing is stale.
+    if not using_iwd:
+        _remove_stale_p2p_interfaces(args.wfd_interface)
 
     peer = _scan_and_select(
         args.wfd_interface,

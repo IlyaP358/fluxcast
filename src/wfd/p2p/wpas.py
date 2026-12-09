@@ -18,8 +18,12 @@ module's job is just to drive the connection itself, replacing
 _connect_peer / _wait_for_nm_activation from nm.py.
 """
 
+import re
+import subprocess
 import time
 from typing import Callable, Optional
+
+from diagnostics import IW_PATHS, _find_binary
 
 from ..config import WFDNotReady
 from ..constants import WFD_RTSP_PORT
@@ -29,7 +33,7 @@ from .dbus import (
 )
 from .device import _p2p_device_iface_paths, _set_p2p_go_intent, _set_p2p_oper_channel
 from .peers import _default_wifi_interface
-from .wpas_ip import configure_ip, get_p2p_role, release_ip_config
+from .wpas_ip import _sudo_run, configure_ip, get_p2p_role, release_ip_config
 
 WPA_IFACE = "fi.w1.wpa_supplicant1.Interface"
 WPA_P2P_IFACE = "fi.w1.wpa_supplicant1.Interface.P2PDevice"
@@ -210,6 +214,10 @@ def connect_via_wpa_supplicant(interface: Optional[str], peer_mac: str,
     iface_path = paths[0]
     physical_iface = interface or _default_wifi_interface()
 
+    # Clear leftovers from previous failed runs before touching the radio:
+    # a squatting P2P-GO interface blocks Find() and every negotiation.
+    _remove_stale_p2p_interfaces(interface)
+
     # Must happen before Find/Connect - see _set_wfd_ies's docstring.
     _set_wfd_ies(rtsp_port)
 
@@ -266,6 +274,39 @@ def connect_via_wpa_supplicant(interface: Optional[str], peer_mac: str,
                                privileged=True)
 
 
+def _remove_stale_p2p_interfaces(interface: Optional[str]) -> None:
+    """Delete leftover p2p-<iface>-* group interfaces from previous runs.
+
+    A failed or interrupted session can leave its P2P group interface
+    behind (e.g. p2p-wlp8s0-7 still attached as P2P-GO). Adapters allow
+    only one P2P-GO at a time, so the leftover squats that slot and every
+    later run fails - discovery finds nothing and Find() times out - until
+    someone removes it by hand. Clearing the leftovers before a session
+    starts makes a failed run self-healing.
+
+    Enumeration needs no privileges; the deletion does (sudo). When there
+    is nothing stale, nothing is run and no sudo prompt appears.
+    """
+    phys = interface or _default_wifi_interface()
+    if not phys:
+        return
+    iw = _find_binary("iw", IW_PATHS)
+    if not iw:
+        return
+    try:
+        listing = subprocess.run([iw, "dev"], capture_output=True, text=True, timeout=5.0)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    names = re.findall(r"Interface\s+(p2p-[A-Za-z0-9_-]+)", listing.stdout)
+    stale = [n for n in names if n == f"p2p-{phys}" or n.startswith(f"p2p-{phys}-")]
+    for name in stale:
+        print(f"[FluxCast WFD] Removing stale P2P interface {name} from a previous session...")
+        result = _sudo_run([iw, "dev", name, "del"], timeout=10.0)
+        if result.returncode != 0:
+            print(f"[FluxCast WFD] Warning: could not remove {name}: "
+                  f"{(result.stderr or result.stdout).strip()}")
+
+
 def release_wpa_supplicant_connection(interface: Optional[str], data_iface: str) -> None:
     """Undo connect_via_wpa_supplicant(): release the IP configuration, tear
     down the P2P group, and hand the data interface back to NetworkManager.
@@ -288,3 +329,8 @@ def release_wpa_supplicant_connection(interface: Optional[str], data_iface: str)
             print("[FluxCast WFD] wpa_supplicant P2P group removed.")
         except Exception as exc:
             print(f"[FluxCast WFD] Warning: GroupRemove failed: {exc}")
+
+    # Belt and braces: if GroupRemove above failed (or the group vanished
+    # on its own), the interface could still squat the adapter's single
+    # P2P-GO slot; clear any leftovers so the next run starts clean.
+    _remove_stale_p2p_interfaces(interface)
