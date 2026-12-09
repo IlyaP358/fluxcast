@@ -7,6 +7,7 @@ import platform
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import asdict, dataclass
 from typing import Optional
 
@@ -43,6 +44,11 @@ PORTAL_GST_AUDIO_ELEMENTS = (
 # Tried in this order by _gst_pick_aac_encoder, which needs exactly one of them.
 PORTAL_GST_AAC_ENCODERS = ("fdkaacenc", "avenc_aac", "voaacenc", "faac")
 
+# Total wall-clock budget for all gst-inspect-1.0 calls in one check run.
+# Without a cap, a host where gst-inspect-1.0 hangs on every element blocks
+# for per-call-timeout × element-count seconds (~80 s worst case).
+_GST_CHECK_BUDGET = 20.0
+
 # What to install when an element is absent. Read off the apt indexes'
 # Gstreamer-Elements fields on Ubuntu 26.04 with GStreamer 1.28, because the
 # grouping is not guessable: fdkaacenc has a package of its own rather than
@@ -66,7 +72,8 @@ _GST_ELEMENT_PACKAGES = {
                "Fedora: gstreamer1-plugins-ugly, RPM Fusion)",
     "avenc_aac": "gstreamer1.0-libav (Arch: gst-libav; "
                  "Fedora: gstreamer1-libav, RPM Fusion)",
-    "fdkaacenc": "gstreamer1.0-fdkaac (Arch: gst-plugins-bad; "
+    "fdkaacenc": "gstreamer1.0-fdkaac (enable multiverse first on Ubuntu; "
+                 "Debian: contrib; Arch: gst-plugins-bad; "
                  "Fedora: gstreamer1-plugins-bad-free)",
     "faac": "not packaged for Debian/Ubuntu (Arch: gst-plugins-bad)",
 }
@@ -173,10 +180,11 @@ def _wf_recorder_check() -> Check:
 _AAC_ENCODER_LABEL = "an AAC encoder"
 
 
-def _gst_element_present(gst_inspect: str, element: str) -> Optional[bool]:
+def _gst_element_present(gst_inspect: str, element: str,
+                          timeout: float = 5.0) -> Optional[bool]:
     """Whether gst-inspect-1.0 can see the element. None means it could not say."""
     try:
-        result = _run([gst_inspect, element], timeout=5.0)
+        result = _run([gst_inspect, element], timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return result.returncode == 0
@@ -221,8 +229,13 @@ def _portal_gst_elements_check(no_audio: bool = False) -> Check:
 
     missing: list[str] = []
     unverified: list[str] = []
+    budget_deadline = time.monotonic() + _GST_CHECK_BUDGET
     for element in required:
-        present = _gst_element_present(gst_inspect, element)
+        remaining = budget_deadline - time.monotonic()
+        if remaining <= 0:
+            unverified.append(element)
+            continue
+        present = _gst_element_present(gst_inspect, element, timeout=min(5.0, remaining))
         if present is None:
             unverified.append(element)
         elif not present:
@@ -231,7 +244,11 @@ def _portal_gst_elements_check(no_audio: bool = False) -> Check:
     chosen_encoder = ""
     if not no_audio:
         for encoder in PORTAL_GST_AAC_ENCODERS:
-            if _gst_element_present(gst_inspect, encoder):
+            remaining = budget_deadline - time.monotonic()
+            if remaining <= 0:
+                unverified.append(_AAC_ENCODER_LABEL)
+                break
+            if _gst_element_present(gst_inspect, encoder, timeout=min(5.0, remaining)):
                 chosen_encoder = encoder
                 break
         else:
@@ -1226,8 +1243,8 @@ def run_diagnostics(skip_firewall: bool = False) -> DiagnosticReport:
         _command_check("iw", "kernel Wi-Fi interface inspection", extra_paths=IW_PATHS),
         _command_check("wpa_cli", "active Wi-Fi Direct scan/control", extra_paths=WPA_CLI_PATHS),
         _command_check("gdbus", "passive wpa_supplicant D-Bus capability checks"),
-        _command_check("gst-launch-1.0", "optional future WFD GStreamer pipeline"),
-        _command_check("gst-inspect-1.0", "optional future WFD codec inspection"),
+        _command_check("gst-launch-1.0", "WFD GStreamer pipeline"),
+        _command_check("gst-inspect-1.0", "WFD GStreamer codec inspection"),
         _portal_gst_elements_check(),
         _python_module_check("dbus_next", "WFD portal capture control plane for KDE/GNOME Wayland"),
         _ffmpeg_encoders(),

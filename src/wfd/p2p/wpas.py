@@ -147,6 +147,32 @@ def _wpas_connect(iface_path: str, peer_path: str, go_intent: int = 0,
         raise WFDNotReady((result.stderr or result.stdout).strip())
 
 
+def _wpas_connect_join(iface_path: str, peer_path: str,
+                        wps_method: str = "pbc") -> None:
+    """Connect to a peer that is already a P2P Group Owner.
+
+    GO Negotiation would fail here because the peer has already committed to
+    a group and won't renegotiate roles. The 'join' key tells wpa_supplicant
+    to skip negotiation and join the existing group directly.
+    """
+    args = (
+        "{"
+        f"'peer': <objectpath '{peer_path}'>, "
+        f"'wps_method': <'{wps_method}'>, "
+        "'join': <true>, "
+        "'persistent': <false>"
+        "}"
+    )
+    result = _gdbus_call([
+        "--dest", WPA_DEST,
+        "--object-path", iface_path,
+        "--method", f"{WPA_P2P_IFACE}.Connect",
+        args,
+    ], timeout=10.0, privileged=True)
+    if result.returncode != 0:
+        raise WFDNotReady((result.stderr or result.stdout).strip())
+
+
 def _list_wpas_interfaces() -> set[str]:
     result = _gdbus_call([
         "--dest", WPA_DEST,
@@ -190,7 +216,8 @@ def connect_via_wpa_supplicant(interface: Optional[str], peer_mac: str,
                                 go_intent: int = 0,
                                 rtsp_port: int = WFD_RTSP_PORT,
                                 p2p_channel: Optional[int] = None,
-                                on_group_interface: Optional[Callable[[str], None]] = None) -> str:
+                                on_group_interface: Optional[Callable[[str], None]] = None,
+                                peer_is_go: Optional[bool] = None) -> str:
     """Full connect flow bypassing NetworkManager. Returns the data interface
     name once it has a real IP address, ready for the RTSP server to use.
     """
@@ -210,15 +237,23 @@ def connect_via_wpa_supplicant(interface: Optional[str], peer_mac: str,
     # right before that call rather than up here alongside discovery.
     # Setting it earlier raced wpa_supplicant's P2P state machine: Find()
     # would report success, but Peers stayed empty.
+    # When joining an existing group (peer_is_go=True), GO Negotiation is
+    # skipped entirely - no intent is needed and setting it may confuse some
+    # wpa_supplicant versions.
     previous_intent = None
     try:
         peer_path = _wait_for_peer(iface_path, peer_mac)
 
-        previous_intent = _set_p2p_go_intent(interface, go_intent, privileged=True)
         interfaces_before = _list_wpas_interfaces()
-        print(f"[FluxCast WFD] Connecting to {peer_mac} directly via wpa_supplicant "
-              "(NetworkManager not involved in this step)...")
-        _wpas_connect(iface_path, peer_path, go_intent=go_intent)
+        if peer_is_go is True:
+            print(f"[FluxCast WFD] Joining existing P2P group owned by {peer_mac} "
+                  "(skipping GO Negotiation)...")
+            _wpas_connect_join(iface_path, peer_path)
+        else:
+            previous_intent = _set_p2p_go_intent(interface, go_intent, privileged=True)
+            print(f"[FluxCast WFD] Connecting to {peer_mac} directly via wpa_supplicant "
+                  "(NetworkManager not involved in this step)...")
+            _wpas_connect(iface_path, peer_path, go_intent=go_intent)
 
         data_iface = _wait_for_group_interface(interfaces_before)
         if on_group_interface is not None:
