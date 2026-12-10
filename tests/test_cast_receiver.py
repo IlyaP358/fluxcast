@@ -6,6 +6,8 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+_STUBBED_MODULES = []
+
 # pychromecast is an optional runtime dependency; stub it so the module imports.
 for _name, _attrs in {
     "pychromecast": {},
@@ -17,9 +19,13 @@ for _name, _attrs in {
         _mod = types.ModuleType(_name)
         _mod.__dict__.update(_attrs)
         sys.modules[_name] = _mod
+        _STUBBED_MODULES.append(_name)
 
 from cast import cast as cast_mod  # noqa: E402
 
+def tearDownModule():
+    for _name in _STUBBED_MODULES:
+        sys.modules.pop(_name, None)
 
 class _Device:
     def __init__(self, app_id, switches=True):

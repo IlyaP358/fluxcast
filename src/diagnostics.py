@@ -270,8 +270,20 @@ def _first_matching_command(commands: list[str]) -> Optional[str]:
     return None
 
 
+def _module_present(module: str) -> bool:
+    """Whether the module can be imported.
+
+    find_spec raises ValueError for a name already in sys.modules without a
+    __spec__, which a stub left by something else produces.
+    """
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def _python_module_check(module: str, purpose: str, required: bool = False) -> Check:
-    if importlib.util.find_spec(module) is not None:
+    if _module_present(module):
         return Check(module, STATUS_OK, purpose, "python module is installed")
     status = STATUS_FAIL if required else STATUS_WARN
     return Check(
@@ -279,6 +291,17 @@ def _python_module_check(module: str, purpose: str, required: bool = False) -> C
         status,
         purpose,
         "python module is missing; install with pip",
+    )
+
+
+def _optional_protocol_check(module: str, package: str, purpose: str) -> Check:
+    if _module_present(module):
+        return Check(module, STATUS_OK, purpose, "python module is installed")
+    return Check(
+        module,
+        STATUS_SKIP,
+        purpose,
+        f"not installed; install {package} if you use this protocol",
     )
 
 
@@ -1230,6 +1253,8 @@ def run_diagnostics(skip_firewall: bool = False) -> DiagnosticReport:
         _command_check("gst-inspect-1.0", "optional future WFD codec inspection"),
         _portal_gst_elements_check(),
         _python_module_check("dbus_next", "WFD portal capture control plane for KDE/GNOME Wayland"),
+        _optional_protocol_check("pychromecast", "pychromecast", "Chromecast/Cast protocol"),
+        _optional_protocol_check("upnpclient", "upnpclient", "DLNA/UPnP protocol"),
         _ffmpeg_encoders(),
         _display_capture_check(),
         _audio_check(),
