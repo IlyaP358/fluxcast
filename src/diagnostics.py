@@ -270,8 +270,20 @@ def _first_matching_command(commands: list[str]) -> Optional[str]:
     return None
 
 
+def _module_present(module: str) -> bool:
+    """Whether the module can be imported.
+
+    find_spec raises ValueError for a name already in sys.modules without a
+    __spec__, which a stub left by something else produces.
+    """
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def _python_module_check(module: str, purpose: str, required: bool = False) -> Check:
-    if importlib.util.find_spec(module) is not None:
+    if _module_present(module):
         return Check(module, STATUS_OK, purpose, "python module is installed")
     status = STATUS_FAIL if required else STATUS_WARN
     return Check(
@@ -283,7 +295,7 @@ def _python_module_check(module: str, purpose: str, required: bool = False) -> C
 
 
 def _optional_protocol_check(module: str, package: str, purpose: str) -> Check:
-    if importlib.util.find_spec(module) is not None:
+    if _module_present(module):
         return Check(module, STATUS_OK, purpose, "python module is installed")
     return Check(
         module,
