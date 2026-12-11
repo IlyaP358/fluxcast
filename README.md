@@ -222,6 +222,14 @@ sudo fluxcast-install-system
 
 `fluxcast-install-system` installs the D-Bus policy, desktop entry, and system packages (GStreamer, ffmpeg, NetworkManager, etc.). Run it once after the pip install.
 
+If you installed into a virtualenv or with `pip install --user`, `sudo` cannot find `fluxcast-install-system` because it is not on root's `PATH`. Run the installer file with the Python you installed FluxCast with (activate the virtualenv first, if you used one):
+
+```bash
+sudo "$(command -v python3)" "$(python3 -c 'import pypi_sysinstall; print(pypi_sysinstall.__file__)')"
+```
+
+If you run the installer without `sudo`, it prints this command with the paths filled in for your install.
+
 
 ### Arch Linux - AUR
 
