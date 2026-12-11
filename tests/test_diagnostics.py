@@ -478,6 +478,44 @@ class PortalGstElementsCheckTest(unittest.TestCase):
         self.assertTrue(any(check.name == "portal gst elements"
                             for check in report.checks))
 
+    def test_budget_exhaustion_marks_remaining_elements_unverified(self):
+        # time.monotonic advances 6 s per call; 20 s budget → 3 elements
+        # get a real inspect before the deadline expires.
+        call_num = [0]
+        def advancing_time():
+            t = call_num[0] * 6.0
+            call_num[0] += 1
+            return t
+
+        run_call_count = [0]
+        def fake_run(argv, timeout=None):
+            run_call_count[0] += 1
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        with mock.patch("diagnostics.shutil.which", return_value="/usr/bin/gst-inspect-1.0"), \
+                mock.patch("diagnostics._run", side_effect=fake_run), \
+                mock.patch("diagnostics.time.monotonic", side_effect=advancing_time):
+            check = diagnostics._portal_gst_elements_check()
+
+        self.assertLess(run_call_count[0], len(diagnostics.PORTAL_GST_VIDEO_ELEMENTS))
+        self.assertEqual(check.status, diagnostics.STATUS_WARN)
+        self.assertIn("could not verify", check.message)
+
+    def test_fdkaac_hint_mentions_required_repos(self):
+        hint = diagnostics._GST_ELEMENT_PACKAGES["fdkaacenc"]
+        self.assertIn("multiverse", hint)
+        self.assertIn("contrib", hint)
+
+    def test_gst_tool_checks_describe_actual_purpose(self):
+        with mock.patch("diagnostics._firewall_check"):
+            report = diagnostics.run_diagnostics(skip_firewall=True)
+        gst_launch = next((c for c in report.checks if c.name == "gst-launch-1.0"), None)
+        gst_inspect = next((c for c in report.checks if c.name == "gst-inspect-1.0"), None)
+        self.assertIsNotNone(gst_launch)
+        self.assertIsNotNone(gst_inspect)
+        self.assertNotIn("optional future", gst_launch.message)
+        self.assertNotIn("optional future", gst_inspect.message)
+
 
 class PortalPreflightSharesTheDoctorListTest(unittest.TestCase):
     """The report and the backend requirement drifted apart once (#129); this
