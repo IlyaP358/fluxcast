@@ -252,11 +252,13 @@ and protocol selection remain controlled by the tray and cannot be set here.
   - `gst-x11`: X11 capture routed through the GStreamer MPEG-TS pipeline (the same one the test pattern uses) instead of ffmpeg. Opt-in and never chosen by `auto`. Use it when a sink connects and streams but shows a black screen on the default ffmpeg path (confirmed on Hisense Vidaa). Requires `gst-launch-1.0`, `ximagesrc` (gst-plugins-good), and `x264enc` (gst-plugins-ugly).
   - `portal` backend requirements: `dbus-next`, `xdg-desktop-portal`, desktop portal backend, and `gst-launch-1.0`.
 - `--wfd-encoder`
-  - H.264 encoder for the `portal` backend. Other backends ignore it.
-  - `x264` (default): software `x264enc`.
-  - `va`: GPU encoding through VA-API `vah264enc` (gst-plugins-bad), which uses far less CPU. Needs a VA-API driver with H.264 encode; on Fedora that is RPM Fusion's `intel-media-driver`, since Fedora's `libva-intel-media-driver` has no H.264. Falls back to `x264` when `vah264enc` is not available.
+  - H.264 encoder for the `portal` and `wf-recorder` backends. Other backends ignore it.
+  - `x264` (default): software `x264enc` (portal) or `libx264` (wf-recorder).
+  - `va`: GPU encoding through VA-API, which uses far less CPU. Needs a VA-API driver with H.264 encode; on Fedora that is RPM Fusion's `intel-media-driver`, since Fedora's `libva-intel-media-driver` has no H.264.
+    - `portal`: `vah264enc` (gst-plugins-bad). Falls back to `x264` when `vah264enc` is not available.
+    - `wf-recorder`: wf-recorder captures DMA-BUF frames and encodes them itself with `h264_vaapi` (scaled and letterboxed with `scale_vaapi`/`pad_vaapi`); ffmpeg only copies the video and encodes the audio. Uses the first usable `/dev/dri/renderD*` node and falls back to `x264` when there is none or wf-recorder fails to start. Constant bitrate at `--bitrate`. On a Radeon 780M at 1080p30 this took the sender from ~1.35 CPU cores to ~0.04.
 - `--wfd-rate-control`
-  - Rate control for `--wfd-encoder va`. Ignored by `x264`.
+  - Rate control for `--wfd-encoder va` on the `portal` backend (the `wf-recorder` path always uses CBR). Ignored by `x264`.
   - `qvbr` (default): constant quality, up to `--bitrate`. Keeps keyframes close to x264's size; falls back to `vbr` when the VA driver does not offer it.
   - `vbr`: sends only what the picture needs, up to `--bitrate`. On Intel, keyframes of a static desktop can grow to ~300 KiB, which a weak Wi-Fi Direct link may drop, leaving the TV loading.
   - `cbr`: always sends the full `--bitrate`, padding frames that need less.
