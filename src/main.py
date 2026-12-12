@@ -41,7 +41,7 @@ Wi-Fi Display (Miracast) Options:
                              RTP media sender (default: auto)
     --wfd-capture-backend auto|portal|wf-recorder|x11grab
                              Desktop capture backend for wfd (default: auto)
-    --wfd-encoder x264|va    H.264 encoder for the portal backend (default: x264)
+    --wfd-encoder x264|va    H.264 encoder for the portal and wf-recorder backends (default: x264)
     --wfd-rate-control vbr|cbr|qvbr
                              Rate control for --wfd-encoder va (default: qvbr)
     --wfd-r2                 Try WFD R2 (wfd2_video_formats) for a better mode, e.g. 1080p60
@@ -169,9 +169,10 @@ def parse_args() -> argparse.Namespace:
                           "MPEG-TS pipeline, for sinks that black-screen on the ffmpeg path)")
     wfd.add_argument("--wfd-encoder", default="x264", dest="wfd_encoder",
                      choices=["x264", "va"],
-                     help="For --protocol wfd, H.264 encoder used by the portal capture "
-                          "backend: x264 (default, software) or va (GPU through VA-API "
-                          "vah264enc; falls back to x264 when it is not available)")
+                     help="For --protocol wfd, H.264 encoder used by the portal and "
+                          "wf-recorder capture backends: x264 (default, software) or va "
+                          "(GPU through VA-API: vah264enc on the portal, wf-recorder's "
+                          "h264_vaapi on wlroots; falls back to x264 when it is not available)")
     wfd.add_argument("--wfd-rate-control", default="qvbr", dest="wfd_rate_control",
                      choices=["vbr", "cbr", "qvbr"],
                      help="For --wfd-encoder va, vah264enc rate control: qvbr (default, "
