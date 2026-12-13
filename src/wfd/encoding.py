@@ -1,5 +1,7 @@
+import functools
 import os
 import re
+import subprocess
 from typing import Optional
 
 from .config import WFDMediaConfig
@@ -19,6 +21,24 @@ def _x264_threads() -> int:
     except (AttributeError, OSError):
         cpus = os.cpu_count() or 1
     return max(1, min(_X264_MAX_THREADS, cpus))
+
+@functools.lru_cache(maxsize=1)
+def _ffmpeg_major_version() -> int:
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-version"], capture_output=True, text=True, timeout=5.0
+        )
+        m = re.search(r"ffmpeg version (?:n?|git-)?(\d+)\.", r.stdout)
+        return int(m.group(1)) if m else 0
+    except Exception:
+        return 0
+
+
+def _thread_queue_size_args() -> list[str]:
+    # -thread_queue_size was an input option until FFmpeg 8; FFmpeg 9 moved it
+    # to the muxer. Version-gate for now; drop once pre-9 usage is negligible.
+    return ["-thread_queue_size", "1024"] if _ffmpeg_major_version() < 9 else []
+
 
 def _parse_resolution(value: Optional[str]) -> Optional[tuple[int, int]]:
     if not value:

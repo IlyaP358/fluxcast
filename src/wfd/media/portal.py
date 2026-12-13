@@ -12,7 +12,8 @@ from ..config import WFDNotReady
 from ..dump import _process_written_bytes
 from ..encoding import (
     _bitrate_to_kbits, _calculate_gop, _fit_inside, _kbits_to_bitrate_text,
-    _effective_kbits, _parse_resolution, _vbv_bufsize, _x264_threads,
+    _effective_kbits, _parse_resolution, _thread_queue_size_args, _vbv_bufsize,
+    _x264_threads,
 )
 from ..env import _detect_audio_monitor
 from ..gst import (
@@ -123,7 +124,7 @@ class PortalMixin:
         ffmpeg_cmd = [
             *_ffmpeg_sender_args(self.config.ffmpeg_stats),
             "-fflags", "+genpts",
-            "-thread_queue_size", "1024",
+            *_thread_queue_size_args(),
             "-f", "rawvideo",
             "-pix_fmt", "yuv420p",
             "-s", f"{cap_w}x{cap_h}",
@@ -132,7 +133,7 @@ class PortalMixin:
         ]
         if not self.config.no_audio:
             ffmpeg_cmd += [
-                "-thread_queue_size", "1024",
+                *_thread_queue_size_args(),
                 "-f", "pulse", "-i", audio_monitor,
                 "-map", "0:v:0", "-map", "1:a:0",
             ]
