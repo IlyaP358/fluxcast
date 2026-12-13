@@ -27,7 +27,7 @@ docker run --rm \
     pip3 install -q appimage-builder 'packaging<22'
 
     wget -q -O /usr/local/bin/appimagetool \
-      https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
+      https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
     chmod +x /usr/local/bin/appimagetool
 
     cd /project/appimage
