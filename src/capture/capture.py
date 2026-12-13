@@ -1,3 +1,4 @@
+import functools
 import glob
 import os
 import re
@@ -10,6 +11,22 @@ from typing import Any, Optional, NamedTuple
 import server as stream_server
 
 FFMPEG_PATH = shutil.which("ffmpeg") or "/usr/sbin/ffmpeg"
+
+
+@functools.lru_cache(maxsize=1)
+def _thread_queue_size_args() -> list[str]:
+    # -thread_queue_size was an input option until FFmpeg 8; FFmpeg 9 moved it
+    # to the muxer. Version-gate for now; drop once pre-9 usage is negligible.
+    # An unreadable version (0) means a master snapshot, so drop it there too.
+    try:
+        r = subprocess.run(
+            [FFMPEG_PATH, "-version"], capture_output=True, text=True, timeout=5.0
+        )
+        m = re.search(r"ffmpeg version (?:n?|git-)?(\d+)\.", r.stdout)
+        major = int(m.group(1)) if m else 0
+    except Exception:
+        major = 0
+    return ["-thread_queue_size", "1024"] if 0 < major < 9 else []
 
 
 def _prepare_capture_hls_dir() -> str:
@@ -515,12 +532,12 @@ def _start_capture_x11grab(
         "-hide_banner",
         "-loglevel", "warning",
         "-y",
-        "-thread_queue_size", "1024",
+        *_thread_queue_size_args(),
         "-f", "x11grab",
         "-framerate", str(fps),
         "-video_size", src_res,
         "-i", f"{display}+{monitor.x},{monitor.y}",
-        "-thread_queue_size", "1024",
+        *_thread_queue_size_args(),
         "-f", "pulse",
         "-i", audio_monitor,
         "-map", "0:v:0",

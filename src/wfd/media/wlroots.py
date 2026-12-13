@@ -6,7 +6,8 @@ from ..config import WFDNotReady
 from ..wf_recorder import find_wf_recorder
 from ..encoding import (
     _bitrate_to_kbits, _calculate_gop, _kbits_to_bitrate_text, _letterbox_vf,
-    _effective_kbits, _parse_resolution, _vbv_bufsize, _x264_threads,
+    _effective_kbits, _parse_resolution, _thread_queue_size_args, _vbv_bufsize,
+    _x264_threads,
 )
 from ..env import _detect_audio_monitor
 from ..modes import _h264_level_for_mode
@@ -52,14 +53,14 @@ class WlrootsMixin:
         ffmpeg_cmd = [
             *_ffmpeg_sender_args(self.config.ffmpeg_stats),
             "-fflags", "+genpts",
-            "-thread_queue_size", "1024",
+            *_thread_queue_size_args(),
             "-f", "nut",
             "-i", "pipe:0",
         ]
 
         if not self.config.no_audio:
             ffmpeg_cmd += [
-                "-thread_queue_size", "1024",
+                *_thread_queue_size_args(),
                 "-f", "pulse",
                 "-i", audio_monitor,
                 "-map", "0:v:0",
