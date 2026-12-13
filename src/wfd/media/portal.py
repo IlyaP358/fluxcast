@@ -189,6 +189,10 @@ class PortalMixin:
                     "gst-launch-1.0", "-q",
                     "pipewiresrc", f"fd={session.pw_fd}", *selector, *extra_src,
                     "do-timestamp=true", "keepalive-time=33",
+                    # Without always-copy=true the ffmpeg path stalls ~20 s in when
+                    # the screen changes: same buffer-pool starvation as #147 on the
+                    # GStreamer path, confirmed in #153.
+                    "always-copy=true",
                     *mem_caps,
                     "!", "queue", "max-size-buffers=64", "leaky=downstream",
                     "!", "videoconvert",
@@ -497,7 +501,7 @@ class PortalMixin:
                 # is not enough - the starvation is about holding the buffers,
                 # not about their memory type.
                 "always-copy=true",
-                "!", "queue", "max-size-buffers=64", "max-size-time=1000000000", "leaky=downstream",
+                "!", "queue", "max-size-buffers=0", "max-size-bytes=134217728", "max-size-time=300000000", "leaky=downstream",
                 # KWin only sends a frame on damage. Thin bursts here and repeat the
                 # last frame after the conversion (see encoder_chain), so a static
                 # screen is not converted and scaled 30 times a second.
