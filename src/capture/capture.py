@@ -17,6 +17,7 @@ FFMPEG_PATH = shutil.which("ffmpeg") or "/usr/sbin/ffmpeg"
 def _thread_queue_size_args() -> list[str]:
     # -thread_queue_size was an input option until FFmpeg 8; FFmpeg 9 moved it
     # to the muxer. Version-gate for now; drop once pre-9 usage is negligible.
+    # An unreadable version (0) means a master snapshot, so drop it there too.
     try:
         r = subprocess.run(
             [FFMPEG_PATH, "-version"], capture_output=True, text=True, timeout=5.0
@@ -25,7 +26,7 @@ def _thread_queue_size_args() -> list[str]:
         major = int(m.group(1)) if m else 0
     except Exception:
         major = 0
-    return ["-thread_queue_size", "1024"] if major < 9 else []
+    return ["-thread_queue_size", "1024"] if 0 < major < 9 else []
 
 
 def _prepare_capture_hls_dir() -> str:

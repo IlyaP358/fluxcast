@@ -37,7 +37,8 @@ def _ffmpeg_major_version() -> int:
 def _thread_queue_size_args() -> list[str]:
     # -thread_queue_size was an input option until FFmpeg 8; FFmpeg 9 moved it
     # to the muxer. Version-gate for now; drop once pre-9 usage is negligible.
-    return ["-thread_queue_size", "1024"] if _ffmpeg_major_version() < 9 else []
+    # An unreadable version (0) means a master snapshot, so drop it there too.
+    return ["-thread_queue_size", "1024"] if 0 < _ffmpeg_major_version() < 9 else []
 
 
 def _parse_resolution(value: Optional[str]) -> Optional[tuple[int, int]]:

@@ -68,10 +68,13 @@ class ThreadQueueSizeArgsTest(unittest.TestCase):
         self.assertEqual(_thread_queue_size_args(), [])
 
     @mock.patch("wfd.encoding.subprocess.run", side_effect=OSError)
-    def test_included_on_detection_failure(self, _run):
-        # Safe fallback: include the flag when version cannot be determined,
-        # so pre-9 systems keep working. FFmpeg 9 users already have a workaround.
-        self.assertEqual(_thread_queue_size_args(), ["-thread_queue_size", "1024"])
+    def test_omitted_on_detection_failure(self, _run):
+        # An unreadable version is almost always a master snapshot, where the
+        # flag kills the session. Every distro package reports a parseable
+        # version, and on the input side the flag has done nothing since the
+        # FFmpeg 7 threading rework, so dropping it costs nothing on the
+        # builds this could misjudge.
+        self.assertEqual(_thread_queue_size_args(), [])
 
 
 if __name__ == "__main__":
