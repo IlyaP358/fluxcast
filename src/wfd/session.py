@@ -6,7 +6,10 @@ from diagnostics import print_report, run_diagnostics
 from .config import WFDMediaConfig, WFDNotReady
 from .constants import WFD_RTSP_PORT, WFD_UIBC_PORT
 from .dump import report_ts_dump
-from .env import _is_hyprland_session, _is_wayland_session
+from .env import (
+    _is_hyprland_session, _is_wayland_session,
+    _prompt_app_audio, _setup_app_audio_monitor, _teardown_app_audio_monitor,
+)
 from .firewall import (
     _close_wfd_firewall_port, _open_wfd_firewall_port, _warn_if_ufw_may_block,
 )
@@ -148,6 +151,17 @@ def start_experimental_backend(args) -> None:
     if media_config.latency_log_path:
         print(f"[FluxCast WFD] Latency log file: {media_config.latency_log_path}")
 
+    app_audio_module_id = None
+    wfd_audio_app = getattr(args, "wfd_audio_app", None)
+    if wfd_audio_app is not None and not no_audio:
+        import dataclasses
+        if wfd_audio_app == "":
+            app_monitor, app_audio_module_id = _prompt_app_audio()
+        else:
+            app_monitor, app_audio_module_id = _setup_app_audio_monitor(wfd_audio_app)
+        if app_monitor is not None:
+            media_config = dataclasses.replace(media_config, audio_device=app_monitor)
+
     rtsp_port = getattr(args, "wfd_rtsp_port", WFD_RTSP_PORT)
     rtsp = WFDRTSPServer(
         media_config=media_config,
@@ -225,6 +239,11 @@ def start_experimental_backend(args) -> None:
         print("\n[FluxCast WFD] Stopping WFD session...")
     finally:
         _cleanup_step("media shutdown", rtsp.stop_all_media)
+        if app_audio_module_id is not None:
+            _cleanup_step(
+                "app audio teardown",
+                lambda: _teardown_app_audio_monitor(app_audio_module_id),
+            )
         _cleanup_step("TS dump report",
                       lambda: report_ts_dump(media_config.dump_ts_path))
         _cleanup_step("RTSP server shutdown", rtsp.stop)
