@@ -197,6 +197,7 @@ def _nm_stop_find(path: str) -> None:
     except Exception:
         pass
 
+
 def _advertise_wfd_source(rtsp_port: int = WFD_RTSP_PORT) -> bool:
     """Put our WFD Source IE into wpa_supplicant's probe requests before a Find.
 
@@ -232,6 +233,7 @@ def _advertise_wfd_source(rtsp_port: int = WFD_RTSP_PORT) -> bool:
         f"'wpa D-Bus Set'. Raw error: {error}"
     )
     return False
+
 
 def _nm_scan(interface: Optional[str], timeout: int) -> list[WFDPeer]:
     path = _nm_p2p_device_path(interface)
