@@ -1,9 +1,5 @@
-"""Decide a sink's audio codec from what it advertised in M3.
-
-A sink that advertises LPCM and no AAC plays LPCM only: the WFD spec allows that,
-and LG WebOS and EZCast/MiraScreen screens do it. The muxer already speaks the
-LPCM wire format, so the decision here is only which codec to negotiate.
-"""
+# A sink that advertises LPCM and no AAC plays LPCM only (LG WebOS, EZCast,
+# MiraScreen); the muxer already speaks that wire format.
 
 from .constants import WFD_AUDIO_AAC, WFD_AUDIO_LPCM_48K
 
