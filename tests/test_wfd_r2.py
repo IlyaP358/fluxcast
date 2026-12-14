@@ -7,7 +7,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from wfd.config import WFDMediaConfig  # noqa: E402
+from wfd.config import WFDMediaConfig, WFDNotReady  # noqa: E402
 from wfd.constants import WFD_CEA_1080P60  # noqa: E402
 from wfd.modes import (  # noqa: E402
     _choose_cea_mode, _parse_sink_r2_video_formats, _parse_sink_video_format,
@@ -82,6 +82,38 @@ class WFDR2Test(unittest.TestCase):
         body = handler._send_request.call_args.kwargs["body"]
         self.assertIn("wfd_video_formats", body)
         self.assertNotIn("wfd2_video_formats", body)
+        self.assertNotIn("wfd_display_edid", body)
+
+    def test_r1_retries_an_unknown_parameter_once_without_edid(self):
+        handler = _WFDRTSPHandler.__new__(_WFDRTSPHandler)
+        handler._write_lock = threading.RLock()
+        handler.server = SimpleNamespace(media_config=WFDMediaConfig(monitor=None))
+        handler.pending = {}
+        handler.next_cseq = 2
+        handler.m3_r2 = False
+        handler.m3_sent = False
+        sent = []
+        handler._send_bytes = sent.append
+        handler._send_m3_get_parameters()
+        status = "RTSP/1.0 451 Parameter Not Understood"
+        handler._handle_response(RTSPMessage(status, {"cseq": "2"}, []))
+        original, retry = (request.split("\r\n\r\n")[1] for request in sent)
+        self.assertIn("wfd_display_edid\r\n", original)
+        self.assertEqual(retry, original.replace("wfd_display_edid\r\n", ""))
+        self.assertIn(f"Content-Length: {len(retry)}\r\n", sent[1])
+        with self.assertRaises(WFDNotReady):
+            handler._handle_response(RTSPMessage(status, {"cseq": "3"}, []))
+        self.assertEqual(len(sent), 2)
+
+    def test_edid_diagnostic_omits_display_identifiers(self):
+        handler = _WFDRTSPHandler.__new__(_WFDRTSPHandler)
+        for value, expected in (("0001 deadbeef", "present"), ("none", "none"), ("", "none")):
+            with self.subTest(value=value), mock.patch("builtins.print") as log:
+                body = f"wfd_display_edid: {value}\r\nwfd_video_formats: none\r\n"
+                handler._log_message(RTSPMessage("RTSP/1.0 200 OK", {}, [], body))
+                log.assert_any_call(f"[FluxCast WFD RTSP]   wfd_display_edid: {expected}")
+                log.assert_any_call("[FluxCast WFD RTSP]   wfd_video_formats: none")
+                self.assertNotIn("deadbeef", str(log.call_args_list))
 
 
 class WFDR2OptInTest(unittest.TestCase):
@@ -102,6 +134,12 @@ class WFDR2OptInTest(unittest.TestCase):
         handler._send_request = mock.Mock()
         handler._send_m3_get_parameters()
         return handler._send_request.call_args.kwargs["body"]
+
+    def test_m3_queries_display_edid_once_in_both_versions(self):
+        for r2 in (False, True):
+            with self.subTest(r2=r2):
+                body = self._m3_body(WFDMediaConfig(monitor=None, r2=r2))
+                self.assertEqual(body.split("\r\n").count("wfd_display_edid"), 1)
 
     def test_off_by_default(self):
         self.assertIs(self._parse([]).wfd_r2, False)

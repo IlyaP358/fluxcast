@@ -81,6 +81,7 @@ class _WFDRTSPHandler(socketserver.StreamRequestHandler):
         self.sink_video_format: Optional[WFDVideoFormat] = None
         self.sink_r2 = False
         self.m3_r2 = self.media_config.r2
+        self.m3_edid = False
         self.negotiated_no_audio = False
         self.m3_sent = False
         self.media: Optional[WFDMediaPipeline] = None
@@ -236,16 +237,19 @@ class _WFDRTSPHandler(socketserver.StreamRequestHandler):
             headers={"Require": "org.wfa.wfd1.0"},
         )
 
-    def _send_m3_get_parameters(self) -> None:
+    def _send_m3_get_parameters(self, *, query_edid: bool = True) -> None:
         if self.m3_sent:
             return
         self.m3_sent = True
+        self.m3_edid = query_edid
         body = (
             "wfd_content_protection\r\n"
             "wfd_video_formats\r\n"
             "wfd_audio_codecs\r\n"
             "wfd_client_rtp_ports\r\n"
         )
+        if query_edid:
+            body += "wfd_display_edid\r\n"
         if self.media_config.uibc:
             body += "wfd_uibc_capability\r\n"
         if self.m3_r2:
@@ -313,7 +317,12 @@ class _WFDRTSPHandler(socketserver.StreamRequestHandler):
                 )
                 self.m3_r2 = False
                 self.m3_sent = False
-                self._send_m3_get_parameters()
+                self._send_m3_get_parameters(query_edid=False)
+                return
+            if name == "M3_GET_PARAMETER" and self.m3_edid and msg.status.startswith("451"):
+                # A diagnostic must not prevent a strict R1 sink from connecting.
+                self.m3_sent = False
+                self._send_m3_get_parameters(query_edid=False)
                 return
             raise WFDNotReady(f"RTSP {name} failed: {msg.start}")
 
@@ -717,5 +726,10 @@ class _WFDRTSPHandler(socketserver.StreamRequestHandler):
                 print(f"[FluxCast WFD RTSP]   {line}")
         if msg.body:
             for line in msg.body.splitlines():
-                if line.startswith("wfd"):
+                if line.partition(":")[0].strip().lower() == "wfd_display_edid":
+                    # EDID can contain the display serial number. Keep it out of shared logs.
+                    value = line.partition(":")[2].strip().lower()
+                    state = "none" if value in ("", "none") else "present"
+                    print(f"[FluxCast WFD RTSP]   wfd_display_edid: {state}")
+                elif line.startswith("wfd"):
                     print(f"[FluxCast WFD RTSP]   {line}")
