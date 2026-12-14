@@ -36,6 +36,6 @@ def get_fluxcast_version() -> str:
             pass
 
     if __installed_version__ != "dev":
-        return __installed_version__
+        return f"{__installed_version__}-p2fix"
 
     return "unknown"

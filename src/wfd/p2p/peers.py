@@ -12,7 +12,11 @@ from ..ie import (
     _wfd_ie_device_info, _wfd_ie_device_name,
 )
 from ..proc import _run
-from .dbus import P2P_GROUP_OWNER, WPS_PUSH_BUTTON
+from .dbus import (
+    P2P_GROUP_OWNER, WPS_PUSH_BUTTON, WPA_DEST, WPA_P2P_IFACE, WPA_PEER_IFACE,
+    _gdbus_call, _object_paths, _variant_number,
+    _wpas_get_property, _wpas_get_string, _wpas_running,
+)
 from .nm import _nm_scan
 
 
@@ -122,13 +126,113 @@ def _parse_peer_name(details: str) -> str:
             return stripped.partition("=")[2]
     return ""
 
+def _wpas_dbus_scan(interface: Optional[str], timeout: int) -> list[WFDPeer]:
+    """Discover P2P peers through wpa_supplicant's own D-Bus API.
+
+    Fallback for hosts where NetworkManager never publishes P2P peers: its
+    WifiP2P Peers property can stay empty even while wpa_supplicant logs
+    P2P-DEVICE-FOUND and registers peer objects under /fi/w1/wpa_supplicant1.
+    wpa's D-Bus reference exposes those objects with DeviceName, Manufacturer,
+    ModelName, config_method and groupcapability; there is no WFD IE property,
+    so wfd_capable stays None (unknown) rather than a false verdict.
+    """
+    if not _wpas_running():
+        return []
+
+    listed = _wpas_get_property("/fi/w1/wpa_supplicant1", WPA_DEST, "Interfaces",
+                                privileged=True)
+    iface_paths = _object_paths(listed)
+    if not iface_paths:
+        print("[FluxCast WFD] wpa_supplicant D-Bus listing returned no interfaces "
+              "(access denied? add your user to the wpa_supplicant group).")
+        return []
+
+    iface_path = None
+    for path in iface_paths:
+        name = _wpas_get_string(path, "fi.w1.wpa_supplicant1.Interface",
+                                "Ifname", privileged=True)
+        if interface is not None and name == interface:
+            iface_path = path
+            break
+        if name and name.startswith("p2p-"):
+            continue
+        if interface is None:
+            iface_path = path
+            break
+    if iface_path is None:
+        iface_path = iface_paths[0]
+
+    display = _wpas_get_string(iface_path, "fi.w1.wpa_supplicant1.Interface",
+                               "Ifname", privileged=True) or iface_path
+    print(f"[FluxCast WFD] Reading wpa_supplicant D-Bus peers on {display}...")
+
+    find_ok = True
+    result = _gdbus_call([
+        "--dest", WPA_DEST,
+        "--object-path", iface_path,
+        "--method", f"{WPA_P2P_IFACE}.Find",
+        f"{{'Timeout': <int32 {timeout}>}}",
+    ], timeout=float(timeout) + 3.0, privileged=True)
+    if result.returncode != 0 and "AccessDenied" in (result.stdout + result.stderr):
+        find_ok = False
+        print("[FluxCast WFD] wpa_supplicant method calls denied for this user; "
+              "using the peer scan NetworkManager already triggered.")
+
+    time.sleep(max(1, timeout) if find_ok else 2)
+    peers_raw = _wpas_get_property(iface_path, WPA_P2P_IFACE, "Peers", privileged=True)
+
+    peers = []
+    for peer_path in _object_paths(peers_raw):
+        key = peer_path.rsplit("/", 1)[-1].lower()
+        if not re.fullmatch(r"[0-9a-f]{12}", key):
+            continue
+        address = ":".join(key[i:i + 2] for i in range(0, 12, 2)).upper()
+        name = _wpas_get_string(peer_path, WPA_PEER_IFACE, "DeviceName", privileged=True)
+        manufacturer = _wpas_get_string(peer_path, WPA_PEER_IFACE, "Manufacturer", privileged=True)
+        model = _wpas_get_string(peer_path, WPA_PEER_IFACE, "ModelName", privileged=True)
+        group = _variant_number(
+            _wpas_get_property(peer_path, WPA_PEER_IFACE, "groupcapability", privileged=True))
+        methods = _variant_number(
+            _wpas_get_property(peer_path, WPA_PEER_IFACE, "config_method", privileged=True))
+        peers.append(WFDPeer(
+            address=address,
+            name=name,
+            details="; ".join(part for part in [
+                f"manufacturer={manufacturer}" if manufacturer else "",
+                f"model={model}" if model else "",
+                f"groupcapability={group}" if group is not None else "",
+                f"config_method={methods}" if methods is not None else "",
+            ] if part),
+            path=peer_path,
+            source="wpa_supplicant-dbus",
+            wfd_capable=None,
+            wfd_device_type=None,
+            is_group_owner=None if group is None else bool(group & P2P_GROUP_OWNER),
+            offers_push_button=None if methods is None else bool(methods & WPS_PUSH_BUTTON),
+        ))
+    return peers
+
+
 def active_scan(interface: Optional[str] = None, timeout: int = 8) -> list[WFDPeer]:
     """Run an active Wi-Fi Direct peer scan.
     """
     try:
-        return _nm_scan(interface=interface, timeout=timeout)
+        peers = _nm_scan(interface=interface, timeout=timeout)
     except WFDNotReady as nm_error:
         print(f"[FluxCast WFD] NetworkManager scan unavailable: {nm_error}")
+        peers = []
+
+    if peers:
+        return peers
+
+    try:
+        peers = _wpas_dbus_scan(interface=interface, timeout=timeout)
+    except Exception as exc:
+        print(f"[FluxCast WFD] wpa_supplicant D-Bus scan failed: {exc}")
+        peers = []
+
+    if peers:
+        return peers
 
     wpa_cli = _find_binary("wpa_cli", WPA_CLI_PATHS)
     if not wpa_cli:
@@ -150,6 +254,16 @@ def active_scan(interface: Optional[str] = None, timeout: int = 8) -> list[WFDPe
                 "wpa_cli cannot access the supplicant control interface. "
                 "This usually needs root, a ctrl_interface group, or a "
                 "NetworkManager D-Bus connection path. Raw error: " + error
+            )
+        if "No such file" in error or "ctrl_ifname" in error:
+            # NixOS keeps the control interface root-only (and the
+            # wpa_supplicant group is empty by default), so this path can
+            # never work for an ordinary user. Say so instead of surfacing
+            # the raw ctrl_ifname error, which looks like a FluxCast bug.
+            raise WFDNotReady(
+                "No Wi-Fi Direct peers found through D-Bus, and the "
+                "wpa_supplicant control interface is unavailable to this "
+                "user (on NixOS it is root-only). Nothing left to scan."
             )
         raise WFDNotReady(error)
 
