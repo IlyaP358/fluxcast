@@ -342,7 +342,7 @@ class PeerBlockerTest(unittest.TestCase):
                     wfd_device_type=WFD_DEVICE_TYPE_PRIMARY_SINK,
                     is_group_owner=True, offers_push_button=False),
         ])
-        self.assertIn("cannot join an existing group", out)
+        self.assertIn("--wfd-p2p-backend wpas", out)
         self.assertIn("pairs by PIN only", out)
 
     def test_unknown_blockers_say_nothing(self):
