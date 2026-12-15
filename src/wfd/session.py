@@ -177,6 +177,7 @@ def start_experimental_backend(args) -> None:
                 rtsp_port=rtsp_port,
                 p2p_channel=getattr(args, "wfd_p2p_channel", None),
                 on_group_interface=rtsp.set_group_interface,
+                peer_is_go=peer.is_group_owner,
             )
         else:
             # Lower our GO intent before negotiation so the TV becomes the group

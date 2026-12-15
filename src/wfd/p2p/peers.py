@@ -227,7 +227,7 @@ def print_scan(peers: list[WFDPeer]) -> None:
         # Either of these makes the connection impossible; unsaid, the user
         # spends 35 seconds on it and gets a bare timeout (#136, #137).
         if peer.is_group_owner:
-            print("      already running its own group; FluxCast can start a "
-                  "new one but cannot join an existing group")
+            print("      already running its own group; use "
+                  "--wfd-p2p-backend wpas to join it directly")
         if peer.offers_push_button is False:
             print("      pairs by PIN only; FluxCast connects by push button")
