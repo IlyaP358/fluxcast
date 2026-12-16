@@ -490,3 +490,4 @@ Detailed flags, modes, and usage examples:
 - Source: [#45](https://github.com/IlyaP358/fluxcast/issues/45)
 
 </details>
+
