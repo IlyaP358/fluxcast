@@ -310,17 +310,17 @@ class _WFDRTSPHandler(socketserver.StreamRequestHandler):
                 )
                 self._keepalive_active = False
                 return
+            if name == "M3_GET_PARAMETER" and self.m3_edid and msg.status.startswith("451"):
+                # Retry without the optional diagnostic before giving up R2 modes.
+                self.m3_sent = False
+                self._send_m3_get_parameters(query_edid=False)
+                return
             if name == "M3_GET_PARAMETER" and self.m3_r2:
                 print(
                     f"[FluxCast WFD RTSP] Sink rejected M3 with WFD R2 parameters "
                     f"({msg.status}); retrying with R1 only."
                 )
                 self.m3_r2 = False
-                self.m3_sent = False
-                self._send_m3_get_parameters(query_edid=False)
-                return
-            if name == "M3_GET_PARAMETER" and self.m3_edid and msg.status.startswith("451"):
-                # A diagnostic must not prevent a strict R1 sink from connecting.
                 self.m3_sent = False
                 self._send_m3_get_parameters(query_edid=False)
                 return
