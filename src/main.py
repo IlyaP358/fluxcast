@@ -104,9 +104,11 @@ def parse_args() -> argparse.Namespace:
                          help="Show program's version number and exit")
 
     general.add_argument("--protocol", default="wfd",
-                         choices=["dlna", "cast", "wfd"],
-                         help="Connection protocol: wfd (Miracast, default), "
-                              "dlna (UPnP fallback), or cast (Chromecast built-in)")
+                         choices=["dlna", "cast", "wfd", "lan", "softap"],
+                         help="Connection protocol: wfd (Miracast/Wi-Fi Direct, default), "
+                              "dlna (UPnP fallback), cast (Chromecast built-in), "
+                              "lan (Miracast over LAN via mDNS/SSDP/BSDP — no P2P driver needed), "
+                              "softap (Miracast via hostapd soft-AP — no P2P kernel support needed)")
     general.add_argument("--tray", action="store_true",
                          help="Launch system tray interface (no terminal needed)")
     general.add_argument("--doctor", action="store_true",
@@ -353,6 +355,28 @@ def main() -> None:
             start_experimental_backend(args)
         except WFDNotReady as exc:
             print(f"[FluxCast WFD] ERROR: {exc}")
+            sys.exit(1)
+        return
+
+    if args.protocol == "lan":
+        from wfd import WFDNotReady
+        from drivers.wfd_lan import run_lan_session
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+        try:
+            run_lan_session(args)
+        except WFDNotReady as exc:
+            print(f"[FluxCast LAN] ERROR: {exc}")
+            sys.exit(1)
+        return
+
+    if args.protocol == "softap":
+        from wfd import WFDNotReady
+        from drivers.wfd_softap import run_softap_session
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+        try:
+            run_softap_session(args)
+        except WFDNotReady as exc:
+            print(f"[FluxCast SoftAP] ERROR: {exc}")
             sys.exit(1)
         return
 
