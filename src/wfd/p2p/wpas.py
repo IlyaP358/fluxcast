@@ -241,6 +241,8 @@ def connect_via_wpa_supplicant(interface: Optional[str], peer_mac: str,
     # skipped entirely - no intent is needed and setting it may confuse some
     # wpa_supplicant versions.
     previous_intent = None
+    data_iface: Optional[str] = None
+    _succeeded = False
     try:
         peer_path = _wait_for_peer(iface_path, peer_mac)
 
@@ -284,8 +286,19 @@ def connect_via_wpa_supplicant(interface: Optional[str], peer_mac: str,
 
         print(f"[FluxCast WFD] {data_iface} is up and IP-configured. "
               "Handing off to the RTSP server.")
+        _succeeded = True
         return data_iface
     finally:
+        if data_iface is not None and not _succeeded:
+            # Group formed but function is raising: session.py's cleanup won't
+            # run because we never returned a value. Tear down the group now,
+            # while wpa_supplicant still knows about it. Deferring risks the
+            # supplicant restarting in between and forgetting the group, leaving
+            # a live P2P-GO netdev that `ip link delete` cannot remove (#127).
+            try:
+                release_wpa_supplicant_connection(interface, data_iface)
+            except Exception as exc:
+                print(f"[FluxCast WFD] Warning: group teardown in exception path failed: {exc}")
         if previous_intent is not None:
             _set_p2p_go_intent(interface, previous_intent, restoring=True,
                                privileged=True)
