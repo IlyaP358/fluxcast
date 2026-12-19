@@ -9,10 +9,10 @@ from ..ie import (
 from .addressing import _is_p2p_group_iface, _valid_interface
 from .dbus import (
     NM_ACTIVE_STATE_NAMES, NM_DEVICE_REASON_NAMES, NM_DEVICE_STATE_NAMES,
-    NM_DEVICE_TYPE_WIFI_P2P,
+    NM_DEVICE_TYPE_WIFI_P2P, WPA_DEST,
     _gdbus_call, _nm_get_property, _nm_get_string, _object_paths,
     _variant_byte_array, _variant_uint, _variant_uint_tuple, _wfd_source_ie,
-    _wpas_peer_capabilities,
+    _wpas_peer_capabilities, _wpas_running,
 )
 
 
@@ -197,12 +197,51 @@ def _nm_stop_find(path: str) -> None:
     except Exception:
         pass
 
+
+def _advertise_wfd_source(rtsp_port: int = WFD_RTSP_PORT) -> bool:
+    """Put our WFD Source IE into wpa_supplicant's probe requests before a Find.
+
+    NetworkManager only hands wpa_supplicant the 'wfd-ies' of a connection
+    when that connection activates, so a bare StartFind probes with no Wi-Fi
+    Display IE at all. Some sinks - the Microsoft Wireless Display Adapter is
+    one - answer only probe requests that carry it, so they never show up in
+    the scan even though Windows, which always sends it, finds them at once.
+
+    WFDIEs is global on the root wpa_supplicant object, so setting it here
+    covers the Find that follows. Best effort and never escalates: the scan
+    runs from the tray, where a sudo prompt has no terminal to appear on
+    (#113). Members of wheel/sudo are covered by FluxCast's D-Bus policy;
+    anyone else gets a hint and a scan that still finds the sinks that do
+    not filter on the IE.
+    """
+    if not _wpas_running():
+        return False  # iwd host: no wpa_supplicant to configure
+    result = _gdbus_call([
+        "--dest", WPA_DEST,
+        "--object-path", "/fi/w1/wpa_supplicant1",
+        "--method", "org.freedesktop.DBus.Properties.Set",
+        WPA_DEST, "WFDIEs",
+        f"<{_variant_byte_array(_wfd_source_ie(rtsp_port))}>",
+    ], timeout=3.0)
+    if result.returncode == 0:
+        return True
+    error = (result.stderr or result.stdout).strip()
+    print(
+        "[FluxCast WFD] Could not advertise Wi-Fi Display during the scan; "
+        "sinks that ignore plain Wi-Fi Direct probes (e.g. Microsoft Wireless "
+        "Display Adapter) will not appear. Run --doctor and check "
+        f"'wpa D-Bus Set'. Raw error: {error}"
+    )
+    return False
+
+
 def _nm_scan(interface: Optional[str], timeout: int) -> list[WFDPeer]:
     path = _nm_p2p_device_path(interface)
     if not path:
         raise WFDNotReady("NetworkManager did not expose a Wi-Fi P2P device.")
 
     iface = _nm_get_string(path, "org.freedesktop.NetworkManager.Device", "Interface") or path
+    _advertise_wfd_source()
     print(f"[FluxCast WFD] Starting NetworkManager Wi-Fi Direct scan on {iface} for {timeout}s...")
     _nm_start_find(path, timeout)
     try:
