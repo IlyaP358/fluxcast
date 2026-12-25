@@ -7,7 +7,8 @@ from dataclasses import replace
 from typing import Optional
 
 from ..config import WFDCEAMode, WFDMediaConfig, WFDNotReady, WFDVideoFormat
-from ..constants import WFD_AUDIO_AAC, WFD_AUDIO_LPCM_48K, WFD_UIBC_PORT
+from ..audio import drops_to_video_only, sink_audio_format
+from ..constants import WFD_UIBC_PORT
 from ..dump import schedule_ts_dump_report
 from ..encoding import _parse_resolution
 from ..latency import _append_latency_log
@@ -82,6 +83,7 @@ class _WFDRTSPHandler(socketserver.StreamRequestHandler):
         self.sink_r2 = False
         self.m3_r2 = self.media_config.r2
         self.negotiated_no_audio = False
+        self.sink_audio_codecs = ""
         self.m3_sent = False
         self.media: Optional[WFDMediaPipeline] = None
         self.connected_at = time.monotonic()
@@ -145,11 +147,11 @@ class _WFDRTSPHandler(socketserver.StreamRequestHandler):
         return _selected_video_format(self.media_config, self.sink_video_format)
 
     def _audio_codecs(self) -> str:
-        if self.media_config.no_audio or self.negotiated_no_audio:
-            return "none"
-        if "microsoft" in self.media_config.peer_name.lower():
-            return WFD_AUDIO_LPCM_48K
-        return WFD_AUDIO_AAC
+        return sink_audio_format(
+            self.sink_audio_codecs,
+            self.media_config.peer_name,
+            self.media_config.no_audio or self.negotiated_no_audio,
+        )
 
     def _send_bytes(self, text: str) -> None:
         with self._write_lock:
@@ -353,20 +355,15 @@ class _WFDRTSPHandler(socketserver.StreamRequestHandler):
                         "input back-channel stays disabled for this session."
                     )
             audio = (params.get("wfd2_audio_codecs", "") if self.sink_r2 else "") or params.get("wfd_audio_codecs", "")
-            _is_microsoft = "microsoft" in self.media_config.peer_name.lower()
-            if (
-                audio
-                and not self.media_config.no_audio
-                and "AAC" not in audio.upper()
-                and not _is_microsoft
-            ):
+            self.sink_audio_codecs = audio
+            if drops_to_video_only(audio, self.media_config.no_audio):
                 self.negotiated_no_audio = True
                 print(
-                    "[FluxCast WFD RTSP] TV did not advertise AAC; "
+                    "[FluxCast WFD RTSP] TV advertised neither AAC nor LPCM; "
                     "falling back to video-only WFD."
                 )
-            if _is_microsoft and audio:
-                print(f"[FluxCast WFD RTSP] Microsoft adapter audio caps: {audio}")
+            elif audio:
+                print(f"[FluxCast WFD RTSP] Sink audio caps: {audio}")
             mode = self._cea_mode()
             print(
                 f"[FluxCast WFD RTSP] TV RTP port: {self.sink_rtp_port}; "
