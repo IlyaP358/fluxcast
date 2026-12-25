@@ -50,6 +50,7 @@ The tray picks your language up from the system locale, no configuration needed.
 | Türkçe | [ayanburak](https://github.com/ayanburak) |
 | 日本語 | [suirindo](https://github.com/suirindo) |
 | Italiano | [GiosiGiova125](https://github.com/GiosiGiova125) |
+| ไทย | [Thakonkert](https://github.com/Thakonkert) |
 
 Adding your language means editing one JSON file and no code at all.
 See [CONTRIBUTING.md](CONTRIBUTING.md#translations).
