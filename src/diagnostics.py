@@ -1272,6 +1272,17 @@ def run_diagnostics(skip_firewall: bool = False) -> DiagnosticReport:
         _python_module_check("dbus_next", "WFD portal capture control plane for KDE/GNOME Wayland"),
         _optional_protocol_check("pychromecast", "pychromecast", "Chromecast/Cast protocol"),
         _optional_protocol_check("upnpclient", "upnpclient", "DLNA/UPnP protocol"),
+        _optional_protocol_check("zeroconf", "zeroconf", "LAN mode mDNS discovery (--protocol lan)"),
+        _command_check(
+            "hostapd",
+            "SoftAP mode Wi-Fi Direct AP (--protocol softap)",
+            extra_paths=["/usr/sbin/hostapd"],
+        ),
+        _command_check(
+            "hostapd_cli",
+            "SoftAP mode WPS PBC keepalive (--protocol softap)",
+            extra_paths=["/usr/sbin/hostapd_cli"],
+        ),
         _ffmpeg_encoders(),
         _display_capture_check(),
         _audio_check(),
