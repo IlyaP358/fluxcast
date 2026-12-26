@@ -202,6 +202,11 @@ def parse_args() -> argparse.Namespace:
                      help="For --protocol wfd, stream video only")
     wfd.add_argument("--wfd-audio-device", default=None, dest="wfd_audio_device",
                      help="Pulse/PipeWire monitor source for --protocol wfd audio")
+    wfd.add_argument("--wfd-audio-app", nargs="?", const="", default=None,
+                     dest="wfd_audio_app", metavar="APP",
+                     help="Capture audio from one application instead of the full desktop "
+                          "mix. Without APP, shows an interactive picker. With APP, matches "
+                          "by sink-input index or app name substring.")
     wfd.add_argument("--wfd-rtsp-port", type=int, default=7236, dest="wfd_rtsp_port",
                      help="RTSP port advertised in WFD IEs (default: 7236)")
     wfd.add_argument("--wfd-no-firewall", action="store_true", dest="wfd_no_firewall",
