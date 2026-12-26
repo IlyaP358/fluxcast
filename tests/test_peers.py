@@ -177,6 +177,7 @@ class NmScanCapabilityTest(unittest.TestCase):
              mock.patch.object(nm, "_nm_get_property", side_effect=fake_get_property), \
              mock.patch.object(nm, "_nm_start_find"), \
              mock.patch.object(nm, "_nm_stop_find"), \
+             mock.patch.object(nm, "_advertise_wfd_source"), \
              mock.patch.object(nm.time, "sleep"):
             return nm._nm_scan(None, 1)
 
@@ -468,6 +469,7 @@ class PeerCapabilityMissTest(unittest.TestCase):
              mock.patch.object(nm, "_nm_get_property", side_effect=fake_get_property), \
              mock.patch.object(nm, "_nm_start_find"), \
              mock.patch.object(nm, "_nm_stop_find"), \
+             mock.patch.object(nm, "_advertise_wfd_source"), \
              mock.patch.object(nm, "_wpas_peer_capabilities", return_value=capabilities), \
              mock.patch.object(nm.time, "sleep"):
             buf = io.StringIO()
