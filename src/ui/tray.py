@@ -37,7 +37,7 @@ def _is_hyprland() -> bool:
 
 
 def _wfd_uses_portal() -> bool:
-    """Mirror wfd.start_experimental_backend()'s auto-portal logic."""
+    """Mirror wfd.start_wfd_session()'s auto-portal logic."""
     return _is_wayland() and not _is_hyprland()
 
 _lock = threading.Lock()
