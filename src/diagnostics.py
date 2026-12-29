@@ -82,10 +82,24 @@ _GST_ELEMENT_PACKAGES = {
 # RTSP port advertised in the WFD IEs; must reach the receiver for streaming.
 WFD_RTSP_PORT = 7236
 
-# NetworkManager brings Wi-Fi Direct (P2P) groups up on this hardcoded subnet.
-# An existing LAN/VPN/docker interface that overlaps it breaks the P2P session
-# in a way that is hard to diagnose, so --doctor surfaces the clash.
+# Wi-Fi Direct (P2P) groups come up on one of these subnets. The first is the
+# usual one when the sink is Group Owner, and what the wpas backend assigns when
+# we are. The second is NetworkManager's subnet for a shared connection, which
+# is where the nm backend lands as Group Owner.
+# An existing LAN/VPN/docker interface that overlaps either breaks the P2P
+# session in a way that is hard to diagnose, so --doctor surfaces the clash.
 WFD_P2P_SUBNET = "192.168.49.0/24"
+WFD_NM_SHARED_SUBNET = "10.42.0.0/24"
+
+# What a session needs from ufw besides the listening ports (#245): RTCP and
+# other return traffic from the sink on either subnet, and the sink's DHCP
+# broadcast, which has no source address yet so the subnet rules miss it.
+UFW_P2P_RULES = (
+    f"sudo ufw allow in from {WFD_P2P_SUBNET} comment 'Miracast P2P client'",
+    f"sudo ufw allow in from {WFD_NM_SHARED_SUBNET} comment 'Miracast P2P GO'",
+    "sudo ufw allow in proto udp from 0.0.0.0 port 68 "
+    "to 255.255.255.255 port 67 comment 'Miracast P2P DHCP'",
+)
 
 # Prefix of the `iw P2P` warning raised for stale Wi-Fi Direct group
 # interfaces. run_diagnostics matches on it so such a row still counts as proof
@@ -875,12 +889,12 @@ def _p2p_slot_check() -> Check:
 
 
 def _subnet_conflict_check() -> Check:
-    """Warn when an existing interface overlaps the Wi-Fi Direct P2P subnet.
+    """Warn when an existing interface overlaps a Wi-Fi Direct P2P subnet.
 
-    NetworkManager provisions Wi-Fi Direct groups on WFD_P2P_SUBNET. If a LAN,
-    VPN, or docker interface already occupies that range, the P2P session fails
-    in a way that is hard to diagnose, so surface the overlap here. This is a
-    read-only check; it never changes any interface.
+    Wi-Fi Direct groups come up on WFD_P2P_SUBNET or WFD_NM_SHARED_SUBNET. If a
+    LAN, VPN, or docker interface already occupies either range, the P2P session
+    fails in a way that is hard to diagnose, so surface the overlap here. This
+    is a read-only check; it never changes any interface.
     """
     name = "P2P subnet"
     if not shutil.which("ip"):
@@ -899,11 +913,12 @@ def _subnet_conflict_check() -> Check:
     except json.JSONDecodeError as exc:
         return Check(name, STATUS_WARN, "could not parse ip addr output", str(exc))
 
-    p2p_net = ipaddress.ip_network(WFD_P2P_SUBNET)
+    subnets = (WFD_P2P_SUBNET, WFD_NM_SHARED_SUBNET)
     conflicts = []
+    clashing = set()
     for iface in interfaces:
         dev = iface.get("ifname", "?")
-        # Wi-Fi Direct interfaces are expected to live on this subnet; a clash is
+        # Wi-Fi Direct interfaces are expected to live on these subnets; a clash is
         # only meaningful when some *other* interface already occupies the range.
         if "p2p" in dev.lower():
             continue
@@ -917,21 +932,24 @@ def _subnet_conflict_check() -> Check:
                 net = ipaddress.ip_network(f"{local}/{prefixlen}", strict=False)
             except ValueError:
                 continue
-            if net.overlaps(p2p_net):
+            overlaps = {s for s in subnets if net.overlaps(ipaddress.ip_network(s))}
+            if overlaps:
                 conflicts.append(f"{dev}={local}/{prefixlen}")
+                clashing |= overlaps
 
     if conflicts:
+        taken = " and ".join(s for s in subnets if s in clashing)
         return Check(
             name,
             STATUS_WARN,
-            f"an existing interface overlaps the Wi-Fi Direct subnet {WFD_P2P_SUBNET}",
+            f"an existing interface overlaps the Wi-Fi Direct subnet {taken}",
             "; ".join(conflicts)
-            + f"; move it off {WFD_P2P_SUBNET} (LAN/VPN/docker) to avoid a P2P clash",
+            + f"; move it off {taken} (LAN/VPN/docker) to avoid a P2P clash",
         )
     return Check(
         name,
         STATUS_OK,
-        f"no interface overlaps the Wi-Fi Direct subnet {WFD_P2P_SUBNET}",
+        f"no interface overlaps the Wi-Fi Direct subnets {' or '.join(subnets)}",
         "",
     )
 
@@ -1070,6 +1088,11 @@ def _ufw_enabled() -> Optional[bool]:
     return match.group(1).lower() == "yes" if match else None
 
 
+def _ufw_allow_hint() -> str:
+    rules = (f"sudo ufw allow {WFD_RTSP_PORT}/tcp", *UFW_P2P_RULES)
+    return "allow WFD traffic with:\n" + "\n".join(f"    {rule}" for rule in rules)
+
+
 def _ufw_check() -> Optional[Check]:
     if not shutil.which("ufw"):
         return None
@@ -1091,7 +1114,7 @@ def _ufw_check() -> Optional[Check]:
             return Check("firewall (ufw)", STATUS_OK,
                          "ufw is installed but disabled; port not blocked",
                          "read from /etc/ufw/ufw.conf; ufw status needs root")
-        detail = (f"open it with: sudo ufw allow {WFD_RTSP_PORT}/tcp\n"
+        detail = (f"{_ufw_allow_hint()}\n"
                   "  or check the current rules with: sudo ufw status")
         if enabled is None:
             return Check("firewall (ufw)", STATUS_WARN,
@@ -1119,7 +1142,7 @@ def _ufw_check() -> Optional[Check]:
         "firewall (ufw)",
         STATUS_WARN,
         f"ufw is active but port {WFD_RTSP_PORT} is not allowed",
-        f"open it with: sudo ufw allow {WFD_RTSP_PORT}/tcp",
+        _ufw_allow_hint(),
     )
 
 

@@ -55,6 +55,8 @@ class FirewallCheckTest(unittest.TestCase):
             check = diagnostics._firewall_check()
         self.assertEqual(check.status, diagnostics.STATUS_WARN)
         self.assertIn(f"ufw allow {diagnostics.WFD_RTSP_PORT}/tcp", check.detail)
+        for rule in diagnostics.UFW_P2P_RULES:
+            self.assertIn(rule, check.detail)
 
     def test_ufw_active_with_port_is_ok(self):
         status = f"Status: active\n{diagnostics.WFD_RTSP_PORT}/tcp  ALLOW  Anywhere"
@@ -203,6 +205,8 @@ class FirewallCheckTest(unittest.TestCase):
         self.assertEqual(check.status, diagnostics.STATUS_WARN)
         self.assertIn(str(diagnostics.WFD_RTSP_PORT), check.message)
         self.assertIn(f"ufw allow {diagnostics.WFD_RTSP_PORT}/tcp", check.detail)
+        for rule in diagnostics.UFW_P2P_RULES:
+            self.assertIn(rule, check.detail)
 
     def test_ufw_without_root_is_ok_when_disabled(self):
         check = self._unprivileged_check(False)
@@ -348,6 +352,19 @@ class SubnetConflictCheckTest(unittest.TestCase):
             check = diagnostics._subnet_conflict_check()
         self.assertEqual(check.status, diagnostics.STATUS_WARN)
         self.assertIn("docker0", check.detail)
+
+    def test_networkmanager_shared_subnet_overlap_warns(self):
+        # The nm backend puts us on 10.42.0.0/24 when we are Group Owner.
+        payload = json.dumps([
+            {"ifname": "tun0", "addr_info": [{"family": "inet", "local": "10.42.0.7", "prefixlen": 24}]},
+        ])
+        with mock.patch("diagnostics.shutil.which", return_value="/usr/sbin/ip"), \
+                mock.patch("diagnostics._run", return_value=_completed(payload)):
+            check = diagnostics._subnet_conflict_check()
+        self.assertEqual(check.status, diagnostics.STATUS_WARN)
+        self.assertIn("tun0", check.detail)
+        self.assertIn("10.42.0.0/24", check.message)
+        self.assertNotIn("192.168.49.0/24", check.message)
 
     def test_containing_supernet_warns(self):
         # A VPN on 192.168.0.0/16 fully contains the P2P subnet.
