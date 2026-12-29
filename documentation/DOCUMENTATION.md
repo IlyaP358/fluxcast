@@ -312,6 +312,9 @@ the port while a session is active and closes it on exit:
 
   ```bash
   sudo ufw allow 7236/tcp
+  sudo ufw allow in from 192.168.49.0/24 comment 'Miracast P2P client'
+  sudo ufw allow in from 10.42.0.0/24 comment 'Miracast P2P GO'
+  sudo ufw allow in proto udp from 0.0.0.0 port 68 to 255.255.255.255 port 67 comment 'Miracast P2P DHCP'
   ```
 
 Pass `--wfd-no-firewall` to skip this entirely and manage the firewall yourself.

@@ -282,11 +282,16 @@ Note: on KDE/GNOME Wayland, WFD auto backend now prefers `portal` first.
 
 Note: on **firewalld** systems, FluxCast opens the WFD RTSP port (`7236/tcp`) for the duration of a session and closes it on exit (no-op without firewalld; disable with `--wfd-no-firewall`). See [DOCUMENTATION.md](documentation/DOCUMENTATION.md) -> "WFD and firewalld".
 
-If you use **ufw**, open the WFD RTSP port before connecting:
+If you use **ufw**, allow the Miracast traffic before connecting:
 
 ```bash
 sudo ufw allow 7236/tcp
+sudo ufw allow in from 192.168.49.0/24 comment 'Miracast P2P client'
+sudo ufw allow in from 10.42.0.0/24 comment 'Miracast P2P GO'
+sudo ufw allow in proto udp from 0.0.0.0 port 68 to 255.255.255.255 port 67 comment 'Miracast P2P DHCP'
 ```
+
+The port alone is not enough: the subnet rules let the return traffic from the TV through, and the last one lets it get an address when this machine is the Wi-Fi Direct Group Owner.
 
 
 ## Documentation

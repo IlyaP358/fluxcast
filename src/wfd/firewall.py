@@ -1,7 +1,7 @@
 import subprocess
 from typing import Sequence
 
-from diagnostics import _firewalld_active, _ufw_enabled
+from diagnostics import UFW_P2P_RULES, _firewalld_active, _ufw_enabled
 
 from .proc import _run
 
@@ -37,6 +37,9 @@ def _warn_if_ufw_may_block(ports: Sequence[tuple[int, str]]) -> None:
     port the sink's RTSP connection arrives on. Each port now says what it
     is instead.
 
+    The listening ports alone are not enough (#245), so the hint also lists
+    the P2P subnet and DHCP rules.
+
     Deliberately file-only - no subprocess. The firewall probe runs on the
     connect path, and a blocking call here was already a problem once (#114).
     """
@@ -50,11 +53,12 @@ def _warn_if_ufw_may_block(ports: Sequence[tuple[int, str]]) -> None:
 
     allow = "\n".join(f"    sudo ufw allow {port}/tcp    # {label}"
                       for port, label in ports)
-    listens_on = "the port" if len(ports) == 1 else "the ports"
+    p2p_rules = "\n".join(f"    {rule}" for rule in UFW_P2P_RULES)
     print(
-        "[FluxCast WFD] ufw is enabled. If the sink never opens its RTSP "
-        f"connection, allow {listens_on} FluxCast listens on:\n"
+        "[FluxCast WFD] ufw is enabled. If the sink never gets an address, never "
+        "connects or drops the session, allow the Miracast traffic:\n"
         f"{allow}\n"
+        f"{p2p_rules}\n"
         "  or pass --wfd-no-firewall to silence this."
     )
 

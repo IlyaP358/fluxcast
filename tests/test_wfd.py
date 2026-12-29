@@ -110,6 +110,14 @@ class UfwSessionHintTest(unittest.TestCase):
         self.assertIn(str(wfd.WFD_RTSP_PORT), out)
         self.assertIn(f"ufw allow {wfd.WFD_RTSP_PORT}/tcp", out)
 
+    def test_hint_covers_the_p2p_subnets_and_dhcp(self):
+        # Opening 7236/tcp alone still left the session dead (#245).
+        out = self._hint_output(True)
+        self.assertIn("ufw allow in from 192.168.49.0/24", out)
+        self.assertIn("ufw allow in from 10.42.0.0/24", out)
+        self.assertIn("ufw allow in proto udp from 0.0.0.0 port 68 "
+                      "to 255.255.255.255 port 67", out)
+
     def test_disabled_ufw_stays_quiet(self):
         self.assertEqual(self._hint_output(False), "")
 
