@@ -118,4 +118,3 @@ AppImage:
   update-information: 'none'
   sign-key: 'None'
   arch: x86_64
-  compression: zstd

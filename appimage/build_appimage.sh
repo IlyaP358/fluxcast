@@ -50,7 +50,16 @@ docker run --rm \
     gcc -o AppDir/usr/bin/fluxcast-launcher /project/appimage/launcher.c
     chmod +x AppDir/usr/bin/fluxcast-launcher
 
-    appimage-builder --recipe AppImageBuilder.yml
+    # appimage-builder packages with mksquashfs -comp xz and the AppImageKit
+    # runtime, which needs libfuse2 (#158). Let it build the AppDir only.
+    # appimagetool ships the static runtime and reads zstd.
+    appimage-builder --recipe AppImageBuilder.yml --skip-appimage
+
+    chmod a+rx AppDir/etc/ssl/private   # ca-certificates leaves it 0700
+
+    # -n: no AppStream metainfo yet.
+    VERSION=\$(grep -m1 -E '^[[:space:]]+version:' AppImageBuilder.yml | awk '{print \$2}')
+    ARCH=x86_64 appimagetool -n --comp zstd AppDir \"FluxCast-\${VERSION}-x86_64.AppImage\"
   "
 
 echo "========================================="
