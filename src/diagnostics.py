@@ -903,9 +903,11 @@ def _subnet_conflict_check() -> Check:
     conflicts = []
     for iface in interfaces:
         dev = iface.get("ifname", "?")
-        # Wi-Fi Direct interfaces are expected to live on this subnet; a clash is
-        # only meaningful when some *other* interface already occupies the range.
-        if "p2p" in dev.lower():
+        # Active (UP) Wi-Fi Direct interfaces belong on this subnet; skip them.
+        # DOWN p2p-* interfaces are orphaned group netdevs from crashed sessions;
+        # they should be reported since the next session needs the same address (#127).
+        flags = iface.get("flags", [])
+        if "p2p" in dev.lower() and "UP" in flags:
             continue
         for addr in iface.get("addr_info", []):
             if addr.get("family") != "inet":
