@@ -1,3 +1,4 @@
+import glob
 import os
 import shutil
 import subprocess
@@ -39,8 +40,22 @@ class X11Mixin:
             )
 
         display = os.environ.get("DISPLAY", monitor.display or ":0")
-        ffmpeg_cmd = [
-            *_ffmpeg_sender_args(self.config.ffmpeg_stats),
+
+        use_va = False
+        render_device = None
+        if self.config.encoder == "va":
+            devices = sorted(glob.glob("/dev/dri/renderD*"))
+            if devices:
+                render_device = devices[0]
+                use_va = True
+            else:
+                print("[FluxCast WFD Media] --wfd-encoder va requested but no /dev/dri/renderD* "
+                      "found; falling back to libx264.")
+
+        ffmpeg_cmd = [*_ffmpeg_sender_args(self.config.ffmpeg_stats)]
+        if use_va:
+            ffmpeg_cmd += ["-vaapi_device", render_device]
+        ffmpeg_cmd += [
             "-fflags", "+genpts",
             *_thread_queue_size_args(),
             "-f", "x11grab",
@@ -60,29 +75,51 @@ class X11Mixin:
         else:
             ffmpeg_cmd += ["-map", "0:v:0"]
 
-        if out_res == src_res:
-            ffmpeg_cmd += ["-vf", "format=yuv420p"]
+        if use_va:
+            if out_res == src_res:
+                ffmpeg_cmd += ["-vf", "format=yuv420p,hwupload"]
+            else:
+                # Letterbox on CPU first, then upload to VAAPI.
+                letterbox = _letterbox_vf(out_res)  # ends with ,format=yuv420p
+                ffmpeg_cmd += ["-vf", f"{letterbox},hwupload"]
+            va_profile = ("constrained_baseline"
+                          if self.config.h264_profile == "baseline"
+                          else self.config.h264_profile)
+            ffmpeg_cmd += [
+                "-c:v", "h264_vaapi",
+                "-profile:v", va_profile,
+                "-level:v", _h264_level_for_mode(self.config),
+                "-r", str(self.config.fps),
+                "-g", str(gop),
+                "-keyint_min", str(gop),
+                "-bf", "0",
+                "-b:v", effective_bitrate,
+                "-maxrate", effective_bitrate,
+                "-bufsize", _vbv_bufsize(effective_bitrate, self.config),
+            ]
         else:
-            ffmpeg_cmd += ["-vf", _letterbox_vf(out_res)]
-
-        ffmpeg_cmd += [
-            "-c:v", "libx264",
-            "-preset", "ultrafast" if parsed_out[1] > 1080 else "veryfast",
-            "-tune", "zerolatency",
-            "-threads", str(_x264_threads()),
-            "-profile:v", self.config.h264_profile,
-            "-level:v", _h264_level_for_mode(self.config),
-            "-pix_fmt", "yuv420p",
-            "-r", str(self.config.fps),
-            "-g", str(gop),
-            "-keyint_min", str(gop),
-            "-sc_threshold", "0",
-            "-bf", "0",
-            "-b:v", effective_bitrate,
-            "-maxrate", effective_bitrate,
-            "-bufsize", _vbv_bufsize(effective_bitrate, self.config),
-            "-x264-params", "repeat-headers=1:aud=1",
-        ]
+            if out_res == src_res:
+                ffmpeg_cmd += ["-vf", "format=yuv420p"]
+            else:
+                ffmpeg_cmd += ["-vf", _letterbox_vf(out_res)]
+            ffmpeg_cmd += [
+                "-c:v", "libx264",
+                "-preset", "ultrafast" if parsed_out[1] > 1080 else "veryfast",
+                "-tune", "zerolatency",
+                "-threads", str(_x264_threads()),
+                "-profile:v", self.config.h264_profile,
+                "-level:v", _h264_level_for_mode(self.config),
+                "-pix_fmt", "yuv420p",
+                "-r", str(self.config.fps),
+                "-g", str(gop),
+                "-keyint_min", str(gop),
+                "-sc_threshold", "0",
+                "-bf", "0",
+                "-b:v", effective_bitrate,
+                "-maxrate", effective_bitrate,
+                "-bufsize", _vbv_bufsize(effective_bitrate, self.config),
+                "-x264-params", "repeat-headers=1:aud=1",
+            ]
 
         if not self.config.no_audio:
             ffmpeg_cmd += [
@@ -97,10 +134,12 @@ class X11Mixin:
 
         ffmpeg_cmd += self._common_output_args()
 
+        encoder_label = f"h264_vaapi ({render_device})" if use_va else "libx264"
         print(
             "[FluxCast WFD Media] Using x11grab backend for desktop capture "
             f"from {display}+{monitor.x},{monitor.y}"
         )
+        print(f"[FluxCast WFD Media] Video encoder   : {encoder_label}")
         if not self.config.no_audio:
             print(f"[FluxCast WFD Media] Capturing audio  : {audio_monitor}")
         if out_res != src_res:
