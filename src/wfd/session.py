@@ -9,6 +9,7 @@ from .dump import report_ts_dump
 from .env import _is_hyprland_session, _is_wayland_session
 from .firewall import (
     _close_wfd_firewall_port, _open_wfd_firewall_port, _warn_if_ufw_may_block,
+    _wfd_firewall_zone,
 )
 from .p2p.device import _set_p2p_device_name, _set_p2p_go_intent
 from .p2p.nm import (
@@ -200,9 +201,10 @@ def start_experimental_backend(args) -> None:
 
         if not getattr(args, "wfd_no_firewall", False):
             uibc_enabled = getattr(args, "wfd_uibc", False)
-            firewall_opened = _open_wfd_firewall_port(rtsp_port)
+            firewall_zone = _wfd_firewall_zone(rtsp.interface)
+            firewall_opened = _open_wfd_firewall_port(rtsp_port, firewall_zone)
             if uibc_enabled:
-                uibc_firewall_opened = _open_wfd_firewall_port(WFD_UIBC_PORT)
+                uibc_firewall_opened = _open_wfd_firewall_port(WFD_UIBC_PORT, firewall_zone)
 
             # One hint per session, covering every port opened above.
             ufw_ports = [(rtsp_port, "RTSP")]
@@ -230,9 +232,9 @@ def start_experimental_backend(args) -> None:
                       lambda: report_ts_dump(media_config.dump_ts_path))
         _cleanup_step("RTSP server shutdown", rtsp.stop)
         if firewall_opened:
-            _cleanup_step("firewall close", lambda: _close_wfd_firewall_port(rtsp_port))
+            _cleanup_step("firewall close", lambda: _close_wfd_firewall_port(rtsp_port, firewall_zone))
         if uibc_firewall_opened:
-            _cleanup_step("UIBC firewall close", lambda: _close_wfd_firewall_port(WFD_UIBC_PORT))
+            _cleanup_step("UIBC firewall close", lambda: _close_wfd_firewall_port(WFD_UIBC_PORT, firewall_zone))
         if active_path:
             _cleanup_step("connection deactivate",
                           lambda: _deactivate_connection(active_path))

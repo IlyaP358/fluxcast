@@ -298,9 +298,11 @@ and protocol selection remain controlled by the tray and cannot be set here.
 ### WFD and firewalld
 
 On **firewalld** systems the temporary Wi-Fi Direct interface (`p2p-wlan0-X`)
-lands in the default zone where the RTSP port (`7236/tcp`) is closed, so the TV
-can't connect back and the session never starts. To avoid this, FluxCast opens
-the port while a session is active and closes it on exit:
+lands in a zone where the RTSP port (`7236/tcp`) is closed, so the TV can't
+connect back and the session never starts. Which zone depends on who owns the
+group: the default zone when the TV does, `nm-shared` when this machine does.
+FluxCast looks up the interface's zone, opens the port there while a session is
+active and closes it on exit:
 
 - Only happens when **firewalld is installed and running**, otherwise it is a
   no-op (no firewall is ever touched).

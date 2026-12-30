@@ -251,6 +251,84 @@ class FirewallPortTest(unittest.TestCase):
         self.assertIn(f"--query-port={port}/tcp", calls[0])
 
 
+class FirewallZoneTest(unittest.TestCase):
+    """The port has to be opened in the zone that filters the group interface."""
+
+    IFACE = "p2p-wlan0-6"
+
+    def _zone(self, bound, default=None, interface=IFACE, active=True):
+        """Look up the zone; `bound` lists the getZoneOfInterface replies."""
+        calls = []
+        replies = {"getZoneOfInterface": iter(bound), "getDefaultZone": iter([default])}
+
+        def fake_run(args, timeout=5.0):
+            # firewall-cmd would put another Polkit dialog in front of the TV.
+            self.assertEqual(args[0], "gdbus")
+            method = next(a for a in args if a.startswith("org.fedoraproject.FirewallD1."))
+            calls.append((method.rsplit(".", 1)[1], *args[args.index(method) + 1:]))
+            reply = next(replies[calls[-1][0]])
+            if isinstance(reply, Exception):
+                raise reply
+            return reply if not isinstance(reply, str) else _completed(f"('{reply}',)\n")
+
+        clock = iter(range(1000))
+        with (
+            patch_all("_firewalld_active", return_value=active),
+            patch_all("_run", side_effect=fake_run),
+            mock.patch("wfd.firewall.time.sleep"),
+            mock.patch("wfd.firewall.time.monotonic", side_effect=lambda: next(clock)),
+        ):
+            return wfd._wfd_firewall_zone(interface), calls
+
+    def test_uses_the_zone_of_the_group_interface(self):
+        for name in ("public", "nm-shared"):
+            zone, calls = self._zone([name])
+            self.assertEqual(zone, name)
+            self.assertEqual(calls, [("getZoneOfInterface", self.IFACE)])
+
+    def test_waits_for_networkmanager_to_bind_the_interface(self):
+        zone, calls = self._zone(["", "", "nm-shared"])
+        self.assertEqual(zone, "nm-shared")
+        self.assertEqual(len(calls), 3)
+
+    def test_unbound_interface_uses_the_default_zone(self):
+        zone, calls = self._zone([""] * 10, default="home")
+        self.assertEqual(zone, "home")
+        self.assertEqual(calls[-1], ("getDefaultZone",))
+
+    def test_failed_lookup_keeps_nm_shared(self):
+        for reply in (_completed("", returncode=1, stderr="Error: AccessDenied"),
+                      _completed("unexpected"),
+                      FileNotFoundError("gdbus"),
+                      subprocess.TimeoutExpired("gdbus", 3)):
+            zone, calls = self._zone([reply])
+            self.assertEqual(zone, "nm-shared")
+            self.assertEqual(len(calls), 1)
+
+    def test_no_lookup_without_firewalld_or_interface(self):
+        self.assertEqual(self._zone([], active=False), ("nm-shared", []))
+        self.assertEqual(self._zone([], interface=None), ("nm-shared", []))
+
+    def test_port_is_opened_and_closed_in_the_given_zone(self):
+        calls = []
+
+        def fake_run(args, timeout=5.0):
+            calls.append(args)
+            if "--query-port" in args[2]:
+                return _completed("no", returncode=1)
+            return _completed("success")
+
+        with (
+            patch_all("_firewalld_active", return_value=True),
+            patch_all("_run", side_effect=fake_run),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertTrue(wfd._open_wfd_firewall_port(wfd.WFD_RTSP_PORT, "public"))
+            wfd._close_wfd_firewall_port(wfd.WFD_RTSP_PORT, "public")
+
+        self.assertEqual([args[1] for args in calls], ["--zone=public"] * 3)
+
+
 class ProgMapTest(unittest.TestCase):
     def test_default_prog_map_is_unchanged(self):
         self.assertEqual(

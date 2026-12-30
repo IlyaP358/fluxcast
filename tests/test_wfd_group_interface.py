@@ -164,6 +164,45 @@ class SessionGroupInterfaceTest(unittest.TestCase):
                         mock.call("wlan0", 0), mock.call("wlan0", 7, restoring=True),
                     ])
 
+    def test_firewall_port_uses_the_zone_of_the_published_group(self):
+        group = "p2p-wlan0-6"
+        args = SimpleNamespace(
+            wfd_interface="wlan0", wfd_timeout=1, wfd_test_pattern=True, wfd_uibc=True,
+            wfd_no_firewall=False, fps=30, bitrate="2M", output_res="1280x720",
+        )
+        server = mock.Mock(interface=None)
+        server.set_group_interface.side_effect = lambda name: setattr(server, "interface", name)
+        replacements = {
+            "run_diagnostics": mock.Mock(return_value=SimpleNamespace(wfd_candidate=True)),
+            "print_report": mock.Mock(),
+            "_nm_p2p_device_path": mock.Mock(return_value="/device/1"),
+            "_nm_p2p_uses_iwd": mock.Mock(return_value=True),
+            "_scan_and_select": mock.Mock(
+                return_value=SimpleNamespace(address="aa:bb:cc:dd:ee:ff", name="receiver")),
+            "_disconnect_device": mock.Mock(),
+            "_connect_peer": mock.Mock(return_value="/active/1"),
+            "_deactivate_connection": mock.Mock(),
+            "_wait_for_nm_activation": mock.Mock(
+                side_effect=lambda _path, *, on_group_interface: on_group_interface(group)),
+            "WFDRTSPServer": mock.Mock(return_value=server),
+            "report_ts_dump": mock.Mock(),
+            "_wfd_firewall_zone": mock.Mock(return_value="public"),
+            "_open_wfd_firewall_port": mock.Mock(return_value=True),
+            "_close_wfd_firewall_port": mock.Mock(),
+            "_warn_if_ufw_may_block": mock.Mock(),
+        }
+        with contextlib.ExitStack() as stack:
+            for name, replacement in replacements.items():
+                stack.enter_context(mock.patch.object(session, name, replacement))
+            stack.enter_context(mock.patch.object(session.threading, "Thread"))
+            stack.enter_context(mock.patch.object(session.time, "sleep", side_effect=KeyboardInterrupt))
+            session.start_experimental_backend(args)
+
+        replacements["_wfd_firewall_zone"].assert_called_once_with(group)
+        ports = [mock.call(session.WFD_RTSP_PORT, "public"), mock.call(session.WFD_UIBC_PORT, "public")]
+        self.assertEqual(replacements["_open_wfd_firewall_port"].call_args_list, ports)
+        self.assertEqual(replacements["_close_wfd_firewall_port"].call_args_list, ports)
+
 
 class SupplicantGroupInterfaceTest(unittest.TestCase):
     def test_connect_publishes_group_before_ip_configuration(self):

@@ -1,5 +1,7 @@
+import re
 import subprocess
-from typing import Sequence
+import time
+from typing import Optional, Sequence
 
 from diagnostics import _firewalld_active, _ufw_enabled
 
@@ -11,14 +13,20 @@ from .proc import _run
 # dialog. Give it the same budget as `--add-port` rather than a 3 s probe.
 _FIREWALL_AUTH_TIMEOUT = 60.0
 
+# Where NetworkManager puts a group we own. Only the fallback for when the zone
+# can't be looked up: with the TV as group owner the link is in the default zone.
 _WFD_FIREWALL_ZONE = "nm-shared"
 
-def _print_firewall_manual_hint(port: int, reason: str) -> None:
+# NetworkManager binds the group interface to a zone shortly after activation.
+_ZONE_BIND_TIMEOUT = 3.0
+
+def _print_firewall_manual_hint(port: int, reason: str,
+                                zone: str = _WFD_FIREWALL_ZONE) -> None:
     print(
         f"[FluxCast WFD] Could not open firewalld port {port}/tcp automatically "
         f"({reason}).\n"
         "  Open it once yourself, then re-run FluxCast:\n"
-        f"    sudo firewall-cmd --permanent --zone={_WFD_FIREWALL_ZONE} --add-port={port}/tcp "
+        f"    sudo firewall-cmd --permanent --zone={zone} --add-port={port}/tcp "
         "&& sudo firewall-cmd --reload\n"
         "  or pass --wfd-no-firewall if you manage the firewall yourself."
     )
@@ -58,7 +66,46 @@ def _warn_if_ufw_may_block(ports: Sequence[tuple[int, str]]) -> None:
         "  or pass --wfd-no-firewall to silence this."
     )
 
-def _open_wfd_firewall_port(port: int) -> bool:
+def _firewalld_get(method: str, *args: str) -> Optional[str]:
+    """Call a firewalld getter that returns one string; None if that failed.
+
+    Over D-Bus because firewalld lets anyone make these calls, while firewall-cmd
+    asks Polkit for full access first. The sink gives up after some seconds, so
+    a lookup must not cost another password dialog.
+    """
+    try:
+        result = _run(["gdbus", "call", "--system",
+                       "--dest", "org.fedoraproject.FirewallD1",
+                       "--object-path", "/org/fedoraproject/FirewallD1",
+                       "--method", f"org.fedoraproject.FirewallD1.{method}", *args],
+                      timeout=3.0)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = re.fullmatch(r"\('([^']*)',\)", result.stdout.strip())
+    return match.group(1) if result.returncode == 0 and match else None
+
+def _wfd_firewall_zone(interface: Optional[str]) -> str:
+    """The firewalld zone that filters the session's P2P group interface.
+
+    It depends on our role: a group we own is a shared connection (nm-shared),
+    but when the TV owns the group the interface goes to the default zone, and a
+    port opened in nm-shared does nothing for it.
+    """
+    if not interface or not _firewalld_active():
+        return _WFD_FIREWALL_ZONE
+    deadline = time.monotonic() + _ZONE_BIND_TIMEOUT
+    while True:
+        zone = _firewalld_get("zone.getZoneOfInterface", interface)
+        if zone is None:
+            return _WFD_FIREWALL_ZONE
+        if zone:
+            return zone
+        if time.monotonic() >= deadline:
+            # firewalld filters an unbound interface through the default zone.
+            return _firewalld_get("getDefaultZone") or _WFD_FIREWALL_ZONE
+        time.sleep(0.2)
+
+def _open_wfd_firewall_port(port: int, zone: str = _WFD_FIREWALL_ZONE) -> bool:
     """
     Runtime-only (no ``--permanent``): cleared on reload/reboot, and removed on
     exit. Returns True only if WE opened it, so the caller knows to undo it; a
@@ -76,13 +123,13 @@ def _open_wfd_firewall_port(port: int) -> bool:
         query = _run(
             [
                 "firewall-cmd",
-                f"--zone={_WFD_FIREWALL_ZONE}",
+                f"--zone={zone}",
                 f"--query-port={port}/tcp",
             ],
             timeout=_FIREWALL_AUTH_TIMEOUT,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        _print_firewall_manual_hint(port, f"could not check existing rule: {exc}")
+        _print_firewall_manual_hint(port, f"could not check existing rule: {exc}", zone)
         return False
 
     # A real query result is the literal ``yes``/``no`` output. Authorization
@@ -96,21 +143,22 @@ def _open_wfd_firewall_port(port: int) -> bool:
         _print_firewall_manual_hint(
             port,
             query_output or "firewall-cmd could not verify the existing rule",
+            zone,
         )
         return False
 
-    print(f"[FluxCast WFD] Opening firewalld port {port}/tcp ({_WFD_FIREWALL_ZONE} zone) "
+    print(f"[FluxCast WFD] Opening firewalld port {port}/tcp ({zone} zone) "
           "for this session; approve the authorization prompt if one appears.")
     try:
-        result = _run(["firewall-cmd", f"--zone={_WFD_FIREWALL_ZONE}",
+        result = _run(["firewall-cmd", f"--zone={zone}",
                        f"--add-port={port}/tcp"],
                       timeout=_FIREWALL_AUTH_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        _print_firewall_manual_hint(port, f"authorization did not complete: {exc}")
+        _print_firewall_manual_hint(port, f"authorization did not complete: {exc}", zone)
         return False
     output = result.stdout + result.stderr
     if result.returncode != 0:
-        _print_firewall_manual_hint(port, output.strip() or "firewall-cmd refused the request")
+        _print_firewall_manual_hint(port, output.strip() or "firewall-cmd refused the request", zone)
         return False
     if "ALREADY_ENABLED" in output.upper():
         return False  # user already had it open; leave it exactly as-is
@@ -118,10 +166,10 @@ def _open_wfd_firewall_port(port: int) -> bool:
           "(removed on exit).")
     return True
 
-def _close_wfd_firewall_port(port: int) -> None:
+def _close_wfd_firewall_port(port: int, zone: str = _WFD_FIREWALL_ZONE) -> None:
     """Undo _open_wfd_firewall_port (best-effort)."""
     try:
-        _run(["firewall-cmd", f"--zone={_WFD_FIREWALL_ZONE}",
+        _run(["firewall-cmd", f"--zone={zone}",
               f"--remove-port={port}/tcp"], timeout=15.0)
         print(f"[FluxCast WFD] Closed firewalld port {port}/tcp.")
     except (OSError, subprocess.TimeoutExpired):
