@@ -78,7 +78,10 @@ def _ts_packet(pid: int, payload: bytes, *,
                adaptation: Optional[bytes] = None) -> bytes:
     """
     Build one 188-byte TS packet.
-    If payload+adaptation < 184 bytes it is stuffed with 0xFF.
+    If payload+adaptation < 184 bytes it is padded with 0x00 bytes, in the
+    adaptation field when one is present and at the tail of the packet.
+    ISO/IEC 13818-1 specifies 0xFF for adaptation field stuffing; the current
+    0x00 behaviour is preserved by tests pending hardware verification.
     """
     flags = 0x40 if pusi else 0x00   # payload_unit_start_indicator
 
