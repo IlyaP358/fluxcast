@@ -809,7 +809,7 @@ class StartBackendDiagnosticsTest(unittest.TestCase):
             patch_all("print_report"),
             self.assertRaises(wfd.WFDNotReady),
         ):
-            wfd.start_experimental_backend(args)
+            wfd.start_wfd_session(args)
 
         run.assert_called_once_with(skip_firewall=True)
 

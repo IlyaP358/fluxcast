@@ -145,7 +145,7 @@ class SessionGroupInterfaceTest(unittest.TestCase):
                     stack.enter_context(mock.patch.object(session, name, replacement))
                 stack.enter_context(mock.patch.object(session.threading, "Thread"))
                 stack.enter_context(mock.patch.object(session.time, "sleep", side_effect=KeyboardInterrupt))
-                session.start_experimental_backend(args)
+                session.start_wfd_session(args)
 
                 server = replacements["WFDRTSPServer"].return_value
                 self.assertEqual(replacements["WFDRTSPServer"].call_args.kwargs["peer_address"], peer.address)

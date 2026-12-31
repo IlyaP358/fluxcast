@@ -345,12 +345,12 @@ def main() -> None:
         return
 
     if args.protocol == "wfd":
-        from wfd import WFDNotReady, start_experimental_backend
+        from wfd import WFDNotReady, start_wfd_session
         # The tray stops casts with SIGTERM; take the same cleanup path as
         # Ctrl+C so the RTSP session is torn down and the P2P group released.
         signal.signal(signal.SIGTERM, signal.default_int_handler)
         try:
-            start_experimental_backend(args)
+            start_wfd_session(args)
         except WFDNotReady as exc:
             print(f"[FluxCast WFD] ERROR: {exc}")
             sys.exit(1)

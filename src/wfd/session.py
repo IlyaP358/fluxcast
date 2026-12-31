@@ -35,7 +35,7 @@ def _cleanup_step(label: str, action) -> None:
     except Exception as exc:
         print(f"[FluxCast WFD] Cleanup step '{label}' failed: {exc}")
 
-def start_experimental_backend(args) -> None:
+def start_wfd_session(args) -> None:
     report = run_diagnostics(skip_firewall=getattr(args, "wfd_no_firewall", False))
     print_report(report)
     print()
