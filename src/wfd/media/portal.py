@@ -476,7 +476,12 @@ class PortalMixin:
                     f"fd={session.pw_fd}",
                     *pipewire_args,
                     "do-timestamp=true",
-                    "!", "video/x-raw(memory:DMABuf)",
+                    # A virtual monitor has no size of its own, so nothing fixates
+                    # the stream and pipewiresrc settles on its 16x16 minimum, which
+                    # vapostproc then blows up to the WFD mode (#241). A monitor or a
+                    # window is sized by the compositor, so only name it when it is not.
+                    "!", "video/x-raw(memory:DMABuf)" + (
+                        "" if session.size else f",width={out_w},height={out_h}"),
                     "!", "videorate", "drop-only=true", f"max-rate={self.config.fps}",
                     "!", "vapostproc",
                     "!", f"video/x-raw(memory:VAMemory),format=NV12,width={fit_w},height={fit_h},"
